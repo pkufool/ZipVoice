@@ -611,7 +611,7 @@ class LibriTTSTokenizer(Tokenizer):
         return token_ids_list
 
 
-def add_tokens(cut_set: CutSet, tokenizer: str, lang: str):
+def add_tokens(cut_set: CutSet, tokenizer: str, lang: str = "en-us"):
     if tokenizer == "emilia":
         tokenizer = EmiliaTokenizer()
     elif tokenizer == "espeak":

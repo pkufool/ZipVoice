@@ -36,7 +36,7 @@ from pathlib import Path
 
 import torch
 
-from zipvoice.models.zipvoice import ZipVoice
+from zipvoice.models.zipvoice_single import ZipVoiceSingle as ZipVoice
 from zipvoice.models.zipvoice_dialog import ZipVoiceDialog, ZipVoiceDialogStereo
 from zipvoice.models.zipvoice_distill import ZipVoiceDistill
 from zipvoice.tokenizer.tokenizer import SimpleTokenizer
