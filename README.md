@@ -163,6 +163,69 @@ python3 -m zipvoice.bin.infer_zipvoice \
 
 - Each line of `test.tsv` is in the format of `{wav_name}\t{prompt_transcription}\t{prompt_wav}\t{text}`.
 
+#### 1.3 Edit the beginning, middle or end of a recording
+
+Use a short mono recording as `--prompt-wav`. Put **one pair of braces** around
+the old words in its complete transcript, and pass only the new words to
+`--text`. The braces select the exact occurrence and trigger automatic
+alignment. Leave speech and its transcript unmarked on at least one side.
+
+**One-time setup** for automatic timing requires `sherpa-onnx` with
+`ForcedAligner` support and a local [MFA model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/fa-models).
+For English, run these commands in the working directory.
+
+```bash
+pip install sherpa-onnx
+wget https://github.com/k2-fsa/sherpa-onnx/releases/download/fa-models/english-mfa-v3.1.0.tar.bz2
+tar xf english-mfa-v3.1.0.tar.bz2
+```
+
+For Chinese, extract [zh-aishell3-pinyin](https://github.com/k2-fsa/sherpa-onnx/releases/download/fa-models/zh-aishell3-pinyin.tar.bz2)
+instead. ZipVoice chooses the Chinese model when the original transcript
+contains Chinese characters and the English model otherwise. It looks inside
+the local ZipVoice model directory, then its parent, then the working directory.
+Set `ZIPVOICE_MFA_MODEL_DIR` once for a custom directory or override it with
+`--mfa-model-dir` for one recording.
+
+**Edit a recording** using the WAV included with the English model.
+
+```bash
+python3 -m zipvoice.bin.infer_zipvoice \
+    --model-name zipvoice_distill \
+    --prompt-wav english-mfa-v3.1.0/en.wav \
+    --prompt-text "ask not what your {country} can do for you, ask what you can do for your country." \
+    --text "city" \
+    --res-wav-path edited.wav
+```
+
+MFA aligns the original words using the model directory's `lexicon.txt`.
+Mark whole words or Chinese characters. MFA preserves any silence before the
+first word or after the last word. Check the logged sample range and use
+manual times if the alignment is inaccurate.
+
+For the same recording, edit the beginning or end by changing just two arguments.
+
+| Edit | `--prompt-text` | `--text` |
+| --- | --- | --- |
+| Beginning | `{ask not} what your country can do for you, ask what you can do for your country.` | `"tell me"` |
+| End | `ask not what your country can do for you, ask what you can do for your {country}.` | `"city"` |
+
+**Optional manual timing** bypasses MFA. For the first “country” above,
+add `--edit-start 0.84 --edit-end 1.22` in seconds, with an inclusive start
+and exclusive end. For the first words, supplying only `--edit-end 0.63`
+edits from sample zero. For the last word, supplying only `--edit-start 3.21`
+edits through the final sample.
+
+Both `infer_zipvoice` and `infer_zipvoice_onnx` support editing with the
+single-speaker models. The decoder uses all available context in one pass.
+By default the edit keeps the original sample count. If the new words sound
+rushed or stretched, set `--edit-duration` in seconds to match their natural
+length. For example, `--edit-duration 0.43` gives “city” 430 ms.
+The output is a full mono float WAV at the source rate, with short
+crossfades inside the edit and unchanged samples
+outside the edit. Editing skips sentence splitting, speed adjustment and
+silence trimming.
+
 ### 2. Dialogue speech generation
 
 #### 2.1 Inference command

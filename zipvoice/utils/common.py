@@ -249,6 +249,46 @@ def prepare_input(
     return return_list
 
 
+def edit_token_inputs(tokens: List[List[int]]) -> Tuple[List[int], List[int]]:
+    """Preserve transcript order and give the ONNX encoder two nonempty inputs."""
+    if len(tokens) != 3 or not tokens[1] or not (tokens[0] or tokens[2]):
+        raise ValueError("Expected replacement tokens and at least one context")
+    left, middle, right = tokens
+    return (left, middle + right) if left else (middle, right)
+
+
+def edit_conditions(
+    embed: torch.Tensor,
+    tokens: List[List[int]],
+    left: torch.Tensor,
+    right: torch.Tensor,
+    num_frames: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Expand the jointly encoded text within each region, masking only the gap.
+
+    left and right are unbatched (frames, mels), with zero frames for an
+    absent side. embed contains one vector per token in transcript order,
+    excluding the encoder's trailing padding token.
+    """
+    if embed.size(1) != sum(map(len, tokens)):
+        raise ValueError("Expected embeddings for left, replacement and right tokens")
+    lengths = (left.size(0), num_frames, right.size(0))
+    indices = []
+    offset = 0
+    for ids, length in zip(tokens, lengths):
+        if not ids and not length:
+            continue
+        if not ids or length < len(ids):
+            raise ValueError("Each region needs at least one frame per token")
+        indices.extend(offset + i * len(ids) // length for i in range(length))
+        offset += len(ids)
+
+    text = embed.index_select(1, torch.tensor(indices, device=embed.device))
+    gap = left.new_zeros(num_frames, left.size(1))
+    speech = torch.cat([left, gap, right]).unsqueeze(0)
+    return text, speech
+
+
 def prepare_avg_tokens_durations(features_lens, tokens_lens):
     tokens_durations = []
     for i in range(len(features_lens)):

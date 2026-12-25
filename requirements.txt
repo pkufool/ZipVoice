@@ -2,6 +2,7 @@
 
 torch
 torchaudio
+soundfile
 numpy
 lhotse
 huggingface_hub

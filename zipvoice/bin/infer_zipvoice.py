@@ -86,6 +86,7 @@ from zipvoice.tokenizer.tokenizer import (
 )
 from zipvoice.utils.checkpoint import load_checkpoint
 from zipvoice.utils.common import AttributeDict, str2bool
+from zipvoice.utils.edit import add_edit_arguments, is_edit_request, run_edit
 from zipvoice.utils.feature import VocosFbank
 from zipvoice.utils.infer import (
     add_punctuation,
@@ -295,6 +296,7 @@ def get_parser():
         default=None,
         help="The path to the TensorRT engine file.",
     )
+    add_edit_arguments(parser)
     return parser
 
 
@@ -721,6 +723,7 @@ def generate_list(
 def main():
     parser = get_parser()
     args = parser.parse_args()
+    editing = is_edit_request(parser, args)
 
     torch.set_num_threads(args.num_thread)
     torch.set_num_interop_threads(args.num_thread)
@@ -840,6 +843,10 @@ def main():
             f"Unsupported feature type: {model_config['feature']['type']}"
         )
     params.sampling_rate = model_config["feature"]["sampling_rate"]
+
+    if editing:
+        run_edit(params, model, vocoder, tokenizer, feature_extractor, params.device)
+        return
 
     logging.info("Start generating...")
     if params.test_list:

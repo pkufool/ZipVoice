@@ -25,6 +25,8 @@ from zipvoice.models.modules.solver import EulerSolver
 from zipvoice.models.modules.zipformer import TTSZipformer
 from zipvoice.utils.common import (
     condition_time_mask,
+    edit_conditions,
+    edit_token_inputs,
     get_tokens_index,
     make_pad_mask,
     pad_labels,
@@ -484,6 +486,37 @@ class ZipVoice(nn.Module):
             ]
 
         return x1_wo_prompt, x1_wo_prompt_lens, x1_prompt, prompt_features_lens
+
+    def sample_edit(
+        self,
+        tokens: List[List[int]],
+        left: torch.Tensor,
+        right: torch.Tensor,
+        num_frames: int,
+        num_step: int = 16,
+        guidance_scale: float = 1.0,
+        t_shift: float = 0.5,
+    ) -> torch.Tensor:
+        """Generate the missing frames with one or two (frames, mels) prompts.
+
+        tokens contains the left, replacement and right token sequences.
+        Use an empty sequence and a zero-frame prompt for an absent side.
+        """
+        head, tail = edit_token_inputs(tokens)
+        embed, _ = self.forward_text_embed([head + tail])
+        text, speech = edit_conditions(embed[:, :-1], tokens, left, right, num_frames)
+        result = self.solver.sample(
+            x=torch.randn_like(speech),
+            text_condition=text,
+            speech_condition=speech,
+            padding_mask=torch.zeros(
+                text.shape[:2], dtype=torch.bool, device=text.device
+            ),
+            num_step=num_step,
+            guidance_scale=guidance_scale,
+            t_shift=t_shift,
+        )
+        return result[0, left.size(0) : left.size(0) + num_frames]
 
     def sample_intermediate(
         self,

@@ -60,7 +60,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import List
 
 import numpy as np
 import onnxruntime as ort
@@ -78,7 +78,13 @@ from zipvoice.tokenizer.tokenizer import (
     LibriTTSTokenizer,
     SimpleTokenizer,
 )
-from zipvoice.utils.common import AttributeDict, str2bool
+from zipvoice.utils.common import (
+    AttributeDict,
+    edit_conditions,
+    edit_token_inputs,
+    str2bool,
+)
+from zipvoice.utils.edit import add_edit_arguments, is_edit_request, run_edit
 from zipvoice.utils.feature import VocosFbank
 from zipvoice.utils.infer import (
     add_punctuation,
@@ -269,6 +275,7 @@ def get_parser():
         help="Whether to remove long silences in the middle of the generated "
         "speech (edge silences will be removed by default).",
     )
+    add_edit_arguments(parser)
     return parser
 
 
@@ -310,7 +317,7 @@ class OnnxModel:
         prompt_tokens: Tensor,
         prompt_features_len: Tensor,
         speed: Tensor,
-    ) -> Tuple[Tensor, Tensor]:
+    ) -> Tensor:
         out = self.text_encoder.run(
             [
                 self.text_encoder.get_outputs()[0].name,
@@ -345,6 +352,29 @@ class OnnxModel:
             },
         )
         return torch.from_numpy(out[0])
+
+    def sample_edit(
+        self,
+        tokens: List[List[int]],
+        left: Tensor,
+        right: Tensor,
+        num_frames: int,
+        num_step: int = 16,
+        guidance_scale: float = 1.0,
+        t_shift: float = 0.5,
+    ) -> Tensor:
+        head, tail = edit_token_inputs(tokens)
+        # With one frame per prompt token and speed 1 the released encoder
+        # returns one embedding per input token, with no trailing pad frames.
+        embed = self.run_text_encoder(
+            torch.tensor([tail], dtype=torch.int64),
+            torch.tensor([head], dtype=torch.int64),
+            torch.tensor(len(head), dtype=torch.int64),
+            torch.tensor(1.0),
+        )
+        text, speech = edit_conditions(embed, tokens, left, right, num_frames)
+        result = solve(self, text, speech, num_step, guidance_scale, t_shift)
+        return result[0, left.size(0) : left.size(0) + num_frames]
 
 
 def sample(
@@ -382,21 +412,23 @@ def sample(
         tokens, prompt_tokens, prompt_features_len, speed
     )
 
-    batch_size, num_frames, _ = text_condition.shape
-    assert batch_size == 1
-    feat_dim = model.feat_dim
+    speech_condition = torch.nn.functional.pad(
+        prompt_features, (0, 0, 0, text_condition.size(1) - prompt_features.size(1))
+    )
+    x = solve(
+        model, text_condition, speech_condition, num_step, guidance_scale, t_shift
+    )
+    return x[:, prompt_features_len.item() :, :]
 
-    # Run flow matching model
+
+def solve(model, text_condition, speech_condition, num_step, guidance_scale, t_shift):
     timesteps = get_time_steps(
         t_start=0.0,
         t_end=1.0,
         num_step=num_step,
         t_shift=t_shift,
     )
-    x = torch.randn(batch_size, num_frames, feat_dim)
-    speech_condition = torch.nn.functional.pad(
-        prompt_features, (0, 0, 0, num_frames - prompt_features.shape[1])
-    )  # (B, T, F)
+    x = torch.randn_like(speech_condition)
     guidance_scale = torch.tensor(guidance_scale, dtype=torch.float32)
 
     for step in range(num_step):
@@ -409,7 +441,6 @@ def sample(
         )
         x = x + v * (timesteps[step + 1] - timesteps[step])
 
-    x = x[:, prompt_features_len.item() :, :]
     return x
 
 
@@ -769,6 +800,7 @@ def generate_list(
 def main():
     parser = get_parser()
     args = parser.parse_args()
+    editing = is_edit_request(parser, args)
 
     torch.set_num_threads(args.num_thread)
     torch.set_num_interop_threads(args.num_thread)
@@ -870,6 +902,12 @@ def main():
             f"Unsupported feature type: {model_config['feature']['type']}"
         )
     params.sampling_rate = model_config["feature"]["sampling_rate"]
+
+    if editing:
+        run_edit(
+            params, model, vocoder, tokenizer, feature_extractor, torch.device("cpu")
+        )
+        return
 
     logging.info("Start generating...")
     if params.test_list:
