@@ -39,7 +39,16 @@ from training text. Stage 4 trains [ZipVoice Small](conf/zipvoice_small.json)
 for 60,000 updates on one GPU. Stage 5 averages the last two checkpoint intervals.
 The recipe uses characters by default. For English or Chinese phonemes, pass
 `--tokenizer emilia`. For other languages, try `--tokenizer espeak --lang de`
-with the appropriate language code.
+with the appropriate language code. Pass `--token-file path/to/tokens.txt`
+to reuse an existing vocabulary and preserve its token IDs.
+
+Both training commands accept the same data options. `--dataset` selects the
+manifest layout, `--tokenizer` converts text to tokens, and `--token-file` maps
+those tokens to IDs. The TSV recipe explicitly uses `--dataset custom` with
+`--train-manifest` and `--dev-manifest`. For a single-speaker subset in the
+Emilia or LibriTTS layout, use `train_zipvoice_single` with the corresponding
+`--dataset` and `--manifest-dir`. Choose a vocabulary that covers the tokens
+in your data and use the same mapping for inference.
 
 - The recipe keeps clips between 1 and 25 seconds. Adjust `--min-len` and `--max-len` as needed.
 - Reduce `--max-duration` if a batch exceeds GPU memory. Set `--world-size` for multiple GPUs.

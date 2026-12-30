@@ -11,7 +11,7 @@ import torch
 from lhotse import Recording, SupervisionSegment
 
 from zipvoice.bin import infer_zipvoice_single as infer
-from zipvoice.bin.train_zipvoice import get_frames_per_token
+from zipvoice.bin.train_zipvoice import get_frames_per_token, get_parser, main
 from zipvoice.models.modules.solver import DiffusionModel
 from zipvoice.models.zipvoice import ZipVoice
 from zipvoice.models.zipvoice_single import ZipVoiceSingle
@@ -36,6 +36,30 @@ def config():
         text_embed_dim=32,
     )
     return config
+
+
+@pytest.mark.parametrize("single_speaker", [False, True])
+def test_data_options_are_independent_of_speaker_mode(single_speaker, monkeypatch):
+    parser = get_parser(single_speaker)
+    defaults = parser.parse_args([])
+    assert defaults.dataset == "emilia"
+    assert defaults.tokenizer == "emilia"
+    assert defaults.token_file == "data/tokens_emilia.txt"
+
+    args = parser.parse_args(
+        ["--dataset", "libritts", "--tokenizer", "simple", "--token-file", "vocab.txt"]
+    )
+    assert (args.dataset, args.tokenizer, args.token_file) == (
+        "libritts",
+        "simple",
+        "vocab.txt",
+    )
+    assert args.train_manifest is None and args.dev_manifest is None
+
+    monkeypatch.setattr(sys, "argv", ["train", "--dataset", "custom"])
+    with pytest.raises(SystemExit) as exc:
+        main(single_speaker)
+    assert exc.value.code == 2
 
 
 def test_loss_and_padding(config):

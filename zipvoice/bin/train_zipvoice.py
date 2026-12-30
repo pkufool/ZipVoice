@@ -300,22 +300,20 @@ def get_parser(single_speaker: bool = False):
         "--dataset",
         type=str,
         default="emilia",
-        choices=["custom"] if single_speaker else ["emilia", "libritts", "custom"],
-        help="The used training dataset",
+        choices=["emilia", "libritts", "custom"],
+        help="Manifest layout. Use custom for explicit train and dev manifests.",
     )
 
     parser.add_argument(
         "--train-manifest",
-        required=single_speaker,
         type=str,
-        help="Path of the training manifest",
+        help="Training manifest for --dataset custom.",
     )
 
     parser.add_argument(
         "--dev-manifest",
-        required=single_speaker,
         type=str,
-        help="Path of the validation manifest",
+        help="Validation manifest for --dataset custom.",
     )
 
     parser.add_argument(
@@ -357,21 +355,17 @@ def get_parser(single_speaker: bool = False):
 
     parser.add_argument(
         "--token-file",
-        required=single_speaker,
         type=str,
-        default=None if single_speaker else "data/tokens_emilia.txt",
-        help="The file that contains information that maps tokens to ids,"
-        "which is a text file with '{token}\t{token_id}' per line.",
+        default="data/tokens_emilia.txt",
+        help="Vocabulary for the chosen tokenizer, one token and ID per tab-separated line.",
     )
 
     parser.set_defaults(single_speaker=single_speaker)
     if single_speaker:
         parser.description = "Train a prompt-free ZipVoice model on one speaker."
         parser.set_defaults(
-            dataset="custom",
             exp_dir="exp/zipvoice_single",
             model_config="conf/zipvoice_small.json",
-            tokenizer="simple",
             use_fp16=torch.cuda.is_available(),
         )
     return parser
@@ -1178,6 +1172,13 @@ def main(single_speaker: bool = False):
     if single_speaker:
         parser.set_defaults(drop_last=False)
     args = parser.parse_args()
+    if args.dataset == "custom":
+        if not args.train_manifest or not args.dev_manifest:
+            parser.error(
+                "--dataset custom requires --train-manifest and --dev-manifest"
+            )
+    elif args.train_manifest or args.dev_manifest:
+        parser.error("Use --dataset custom with --train-manifest and --dev-manifest")
     args.exp_dir = Path(args.exp_dir)
 
     world_size = args.world_size

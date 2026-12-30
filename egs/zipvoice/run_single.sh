@@ -9,6 +9,7 @@ data_dir=data
 exp_dir=exp/zipvoice_single
 model_config=conf/zipvoice_small.json
 tokenizer=simple
+token_file=
 lang=en-us
 nj=4
 world_size=1
@@ -24,6 +25,7 @@ avg=2
 
 help_message="Usage: bash run_single.sh [--stage 1] [--stop-stage 5] [--tokenizer simple]
 Read single_train.tsv and single_dev.tsv in <data-dir>/raw.
+Pass --token-file PATH to reuse a vocabulary instead of building one.
 Stages: 1 manifests, 2 features, 3 tokens, 4 training, 5 averaging."
 . ./utils/parse_options.sh
 
@@ -57,7 +59,11 @@ if (( stage <= 3 && stop_stage >= 3 )); then
             --dest "$tokenized/$split.jsonl.gz" \
             --tokenizer "$tokenizer" --lang "$lang" "$@"
     }
-    prepare_single_split train --tokens "$tokenized/tokens.txt"
+    if [[ -n $token_file ]]; then
+        prepare_single_split train
+    else
+        prepare_single_split train --tokens "$tokenized/tokens.txt"
+    fi
     prepare_single_split dev
 fi
 
@@ -69,7 +75,8 @@ if (( stage <= 4 && stop_stage >= 4 )); then
         --save-every-n "$save_every_n" --average-period "$average_period" \
         --model-config "$model_config" --exp-dir "$exp_dir" \
         --tokenizer "$tokenizer" --lang "$lang" \
-        --token-file "$tokenized/tokens.txt" \
+        --token-file "${token_file:-$tokenized/tokens.txt}" \
+        --dataset custom \
         --train-manifest "$tokenized/train.jsonl.gz" \
         --dev-manifest "$tokenized/dev.jsonl.gz"
 fi
