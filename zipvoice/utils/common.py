@@ -568,6 +568,11 @@ def get_git_branch_name():
 
 def get_env_info() -> Dict[str, Any]:
     """Get the environment information."""
+    hostname = socket.gethostname()
+    try:
+        ip_address = socket.gethostbyname(hostname)
+    except socket.gaierror:
+        ip_address = None
     return {
         "torch-version": str(torch.__version__),
         "torch-cuda-available": torch.cuda.is_available(),
@@ -577,8 +582,8 @@ def get_env_info() -> Dict[str, Any]:
         "zipvoice-git-sha1": get_git_sha1(),
         "zipvoice-git-date": get_git_date(),
         "zipvoice-path": str(Path(__file__).resolve().parent.parent),
-        "hostname": socket.gethostname(),
-        "IP address": socket.gethostbyname(socket.gethostname()),
+        "hostname": hostname,
+        "IP address": ip_address,
     }
 
 

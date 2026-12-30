@@ -611,19 +611,25 @@ class LibriTTSTokenizer(Tokenizer):
         return token_ids_list
 
 
+def get_tokenizer(
+    name: str, token_file: Optional[str] = None, lang: str = "en-us"
+) -> Tokenizer:
+    """Create the same tokenizer for data preparation, training and synthesis."""
+    if name == "emilia":
+        return EmiliaTokenizer(token_file=token_file)
+    if name == "espeak":
+        return EspeakTokenizer(token_file=token_file, lang=lang)
+    if name == "dialog":
+        return DialogTokenizer(token_file=token_file)
+    if name == "libritts":
+        return LibriTTSTokenizer(token_file=token_file)
+    if name == "simple":
+        return SimpleTokenizer(token_file=token_file)
+    raise ValueError(f"Unsupported tokenizer: {name}.")
+
+
 def add_tokens(cut_set: CutSet, tokenizer: str, lang: str = "en-us"):
-    if tokenizer == "emilia":
-        tokenizer = EmiliaTokenizer()
-    elif tokenizer == "espeak":
-        tokenizer = EspeakTokenizer(lang=lang)
-    elif tokenizer == "dialog":
-        tokenizer = DialogTokenizer()
-    elif tokenizer == "libritts":
-        tokenizer = LibriTTSTokenizer()
-    elif tokenizer == "simple":
-        tokenizer = SimpleTokenizer()
-    else:
-        raise ValueError(f"Unsupported tokenizer: {tokenizer}.")
+    tokenizer = get_tokenizer(tokenizer, lang=lang)
 
     def _prepare_cut(cut):
         # Each cut only contains one supervision

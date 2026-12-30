@@ -4,6 +4,8 @@ torch
 torchaudio
 numpy
 lhotse
+lilcom
+soundfile
 huggingface_hub
 safetensors
 tensorboard

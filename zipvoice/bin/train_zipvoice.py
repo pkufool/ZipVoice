@@ -49,7 +49,7 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn as nn
 from lhotse.cut import Cut, CutSet
-from lhotse.utils import fix_random_seed
+from lhotse.utils import compute_num_frames, fix_random_seed
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Optimizer
@@ -58,12 +58,8 @@ from torch.utils.tensorboard import SummaryWriter
 import zipvoice.utils.diagnostics as diagnostics
 from zipvoice.dataset.datamodule import TtsDataModule
 from zipvoice.models.zipvoice import ZipVoice
-from zipvoice.tokenizer.tokenizer import (
-    EmiliaTokenizer,
-    EspeakTokenizer,
-    LibriTTSTokenizer,
-    SimpleTokenizer,
-)
+from zipvoice.models.zipvoice_single import ZipVoiceSingle
+from zipvoice.tokenizer.tokenizer import get_tokenizer
 from zipvoice.utils.checkpoint import (
     load_checkpoint,
     remove_checkpoints,
@@ -88,6 +84,7 @@ from zipvoice.utils.common import (
     str2bool,
     torch_autocast,
 )
+from zipvoice.utils.feature import VocosFbankConfig
 from zipvoice.utils.hooks import register_inf_check_hooks
 from zipvoice.utils.lr_scheduler import Eden, FixedLRScheduler, LRScheduler
 from zipvoice.utils.optim import ScaledAdam
@@ -95,7 +92,7 @@ from zipvoice.utils.optim import ScaledAdam
 LRSchedulerType = Union[torch.optim.lr_scheduler._LRScheduler, LRScheduler]
 
 
-def get_parser():
+def get_parser(single_speaker: bool = False):
     parser = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
@@ -241,13 +238,8 @@ def get_parser():
         "--save-every-n",
         type=int,
         default=5000,
-        help="""Save checkpoint after processing this number of batches"
-        periodically. We save checkpoint to exp-dir/ whenever
-        params.batch_idx_train % save_every_n == 0. The checkpoint filename
-        has the form: f'exp-dir/checkpoint-{params.batch_idx_train}.pt'
-        Note: It also saves checkpoint to `exp-dir/epoch-xxx.pt` at the
-        end of each epoch where `xxx` is the epoch number counting from 1.
-        """,
+        help="Save checkpoint-N.pt every N batches and on the final iteration. "
+        "Single-speaker training with --num-iters skips epoch checkpoints.",
     )
 
     parser.add_argument(
@@ -308,18 +300,20 @@ def get_parser():
         "--dataset",
         type=str,
         default="emilia",
-        choices=["emilia", "libritts", "custom"],
+        choices=["custom"] if single_speaker else ["emilia", "libritts", "custom"],
         help="The used training dataset",
     )
 
     parser.add_argument(
         "--train-manifest",
+        required=single_speaker,
         type=str,
         help="Path of the training manifest",
     )
 
     parser.add_argument(
         "--dev-manifest",
+        required=single_speaker,
         type=str,
         help="Path of the validation manifest",
     )
@@ -363,12 +357,23 @@ def get_parser():
 
     parser.add_argument(
         "--token-file",
+        required=single_speaker,
         type=str,
-        default="data/tokens_emilia.txt",
+        default=None if single_speaker else "data/tokens_emilia.txt",
         help="The file that contains information that maps tokens to ids,"
         "which is a text file with '{token}\t{token_id}' per line.",
     )
 
+    parser.set_defaults(single_speaker=single_speaker)
+    if single_speaker:
+        parser.description = "Train a prompt-free ZipVoice model on one speaker."
+        parser.set_defaults(
+            dataset="custom",
+            exp_dir="exp/zipvoice_single",
+            model_config="conf/zipvoice_small.json",
+            tokenizer="simple",
+            use_fp16=torch.cuda.is_available(),
+        )
     return parser
 
 
@@ -642,10 +647,8 @@ def train_one_epoch(
                 model_avg=model_avg,
             )
 
-        if (
-            params.batch_idx_train > 0
-            and params.batch_idx_train % params.save_every_n == 0
-        ):
+        last_iter = params.batch_idx_train == params.num_iters
+        if params.batch_idx_train % params.save_every_n == 0 or last_iter:
             save_checkpoint_with_global_batch_idx(
                 out_dir=params.exp_dir,
                 global_batch_idx=params.batch_idx_train,
@@ -663,7 +666,7 @@ def train_one_epoch(
                 topk=params.keep_last_k,
                 rank=rank,
             )
-        if params.num_iters > 0 and params.batch_idx_train > params.num_iters:
+        if last_iter:
             break
         if params.batch_idx_train % 100 == 0 and params.use_fp16:
             # If the grad scale was less than 1, try increasing it. The _growth_interval
@@ -714,7 +717,9 @@ def train_one_epoch(
                         params.batch_idx_train,
                     )
 
-    loss_value = tot_loss["loss"]
+    if not tot_loss["frames"]:
+        raise ValueError("No training batches. Check duration filters and --drop-last.")
+    loss_value = tot_loss["loss"] / tot_loss["frames"]
     params.train_loss = loss_value
     if params.train_loss < params.best_train_loss:
         params.best_train_epoch = params.cur_epoch
@@ -756,9 +761,11 @@ def compute_validation_loss(
         tot_loss = tot_loss + loss_info
 
     if world_size > 1:
-        tot_loss.reduce(loss.device)
+        tot_loss.reduce(device)
 
-    loss_value = tot_loss["loss"]
+    if not tot_loss["frames"]:
+        raise ValueError("No validation batches. Check the dev manifest and filters.")
+    loss_value = tot_loss["loss"] / tot_loss["frames"]
     if loss_value < params.best_valid_loss:
         params.best_valid_epoch = params.cur_epoch
         params.best_valid_loss = loss_value
@@ -857,6 +864,41 @@ def tokenize_text(c: Cut, tokenizer):
     return c
 
 
+def get_frames_per_token(train_cuts: CutSet, dev_cuts: CutSet) -> float:
+    """Validate single-speaker splits and estimate the rate on training data.
+
+    Args:
+        train_cuts: Filtered training cuts with token IDs.
+        dev_cuts: Filtered validation cuts with token IDs.
+
+    Returns:
+        Total training frames divided by total in-vocabulary training tokens.
+    """
+    frames = tokens = 0
+    speakers = set()
+    frame_shift = VocosFbankConfig.hop_length / VocosFbankConfig.sampling_rate
+    for name, cuts in (("train", train_cuts), ("dev", dev_cuts)):
+        if not len(cuts):
+            raise ValueError(f"No {name} cuts after duration filtering")
+        for cut in cuts:
+            sup = cut.supervisions[0]
+            if not sup.tokens:
+                raise ValueError(f"No in-vocabulary tokens for {name} cut {cut.id}")
+            if sup.speaker:
+                speakers.add(sup.speaker)
+            if name == "train":
+                tokens += len(sup.tokens)
+                if cut.has_features:
+                    frames += cut.num_frames
+                else:
+                    frames += compute_num_frames(
+                        cut.duration, frame_shift, cut.sampling_rate
+                    )
+    if len(speakers) > 1:
+        raise ValueError("Expected the same speaker in all train and dev cuts")
+    return frames / tokens
+
+
 def run(rank, world_size, args):
     """
     Args:
@@ -885,8 +927,12 @@ def run(rank, world_size, args):
         setup_dist(rank, world_size, params.master_port)
 
     os.makedirs(f"{params.exp_dir}", exist_ok=True)
-    copyfile(src=params.model_config, dst=f"{params.exp_dir}/model.json")
-    copyfile(src=params.token_file, dst=f"{params.exp_dir}/tokens.txt")
+    if rank == 0:
+        if not params.single_speaker:
+            copyfile(params.model_config, params.exp_dir / "model.json")
+        token_path = params.exp_dir / "tokens.txt"
+        if Path(params.token_file).resolve() != token_path.resolve():
+            copyfile(params.token_file, token_path)
     setup_logger(f"{params.exp_dir}/log/log-train")
 
     if args.tensorboard and rank == 0:
@@ -900,15 +946,7 @@ def run(rank, world_size, args):
         params.device = torch.device("cpu")
     logging.info(f"Device: {params.device}")
 
-    if params.tokenizer == "emilia":
-        tokenizer = EmiliaTokenizer(token_file=params.token_file)
-    elif params.tokenizer == "libritts":
-        tokenizer = LibriTTSTokenizer(token_file=params.token_file)
-    elif params.tokenizer == "espeak":
-        tokenizer = EspeakTokenizer(token_file=params.token_file, lang=params.lang)
-    else:
-        assert params.tokenizer == "simple"
-        tokenizer = SimpleTokenizer(token_file=params.token_file)
+    tokenizer = get_tokenizer(params.tokenizer, params.token_file, params.lang)
 
     tokenizer_config = {"vocab_size": tokenizer.vocab_size, "pad_id": tokenizer.pad_id}
     params.update(tokenizer_config)
@@ -917,7 +955,8 @@ def run(rank, world_size, args):
 
     logging.info("About to create model")
 
-    model = ZipVoice(
+    model_cls = ZipVoiceSingle if params.single_speaker else ZipVoice
+    model = model_cls(
         **model_config["model"],
         **tokenizer_config,
     )
@@ -1021,7 +1060,7 @@ def run(rank, world_size, args):
         # To avoid OOM issues due to too long dev cuts
         dev_cuts = dev_cuts.filter(_remove_short_and_long_utt)
 
-    if params.tokenizer in ["emilia", "espeak", "dialog"]:
+    if not params.single_speaker and params.tokenizer in ["emilia", "espeak", "dialog"]:
         if not hasattr(train_cuts[0].supervisions[0], "tokens") or not hasattr(
             dev_cuts[0].supervisions[0], "tokens"
         ):
@@ -1032,6 +1071,24 @@ def run(rank, world_size, args):
     _tokenize_text = partial(tokenize_text, tokenizer=tokenizer)
     train_cuts = train_cuts.map(_tokenize_text)
     dev_cuts = dev_cuts.map(_tokenize_text)
+
+    if params.single_speaker:
+        # Tokenize once for small corpora that are reused over many epochs.
+        train_cuts = train_cuts.to_eager()
+        dev_cuts = dev_cuts.to_eager()
+        params.frames_per_token = get_frames_per_token(train_cuts, dev_cuts)
+        logging.info(f"Training set: {params.frames_per_token:.3f} frames per token")
+        if tb_writer is not None:
+            tb_writer.add_scalar("train/frames_per_token", params.frames_per_token, 0)
+        if rank == 0:
+            model_config["inference"] = {
+                "frames_per_token": params.frames_per_token,
+                "tokenizer": params.tokenizer,
+                "lang": params.lang,
+                "feat_scale": params.feat_scale,
+            }
+            with open(params.exp_dir / "model.json", "w") as f:
+                json.dump(model_config, f, indent=2)
 
     train_dl = datamodule.train_dataloaders(train_cuts)
 
@@ -1048,6 +1105,8 @@ def run(rank, world_size, args):
     logging.info("Training started")
 
     for epoch in range(params.start_epoch, params.num_epochs + 1):
+        if params.num_iters > 0 and params.batch_idx_train >= params.num_iters:
+            break
         logging.info(f"Start epoch {epoch}")
 
         if params.lr_hours == 0:
@@ -1074,12 +1133,15 @@ def run(rank, world_size, args):
             rank=rank,
         )
 
-        if params.num_iters > 0 and params.batch_idx_train > params.num_iters:
-            break
-
         if params.print_diagnostics:
             diagnostic.print_diagnostics()
             break
+
+        # Small corpora can cycle through thousands of epochs in iteration mode.
+        if params.num_iters > 0 and (
+            params.single_speaker or params.batch_idx_train >= params.num_iters
+        ):
+            continue
 
         filename = params.exp_dir / f"epoch-{params.cur_epoch}.pt"
         save_checkpoint(
@@ -1110,9 +1172,11 @@ def run(rank, world_size, args):
         cleanup_dist()
 
 
-def main():
-    parser = get_parser()
+def main(single_speaker: bool = False):
+    parser = get_parser(single_speaker)
     TtsDataModule.add_arguments(parser)
+    if single_speaker:
+        parser.set_defaults(drop_last=False)
     args = parser.parse_args()
     args.exp_dir = Path(args.exp_dir)
 

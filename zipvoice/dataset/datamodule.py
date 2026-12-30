@@ -28,7 +28,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from lhotse import CutSet, load_manifest_lazy
-from lhotse.dataset import DynamicBucketingSampler, SimpleCutSampler
+from lhotse.dataset import BucketingSampler, DynamicBucketingSampler, SimpleCutSampler
 from lhotse.dataset.input_strategies import OnTheFlyFeatures, PrecomputedFeatures
 from lhotse.utils import fix_random_seed
 from torch.utils.data import DataLoader
@@ -174,7 +174,8 @@ class TtsDataModule:
             return_cuts=self.args.return_cuts,
         )
 
-        if self.args.bucketing_sampler:
+        bucket = self.args.bucketing_sampler and self.args.num_buckets > 1
+        if bucket and cuts_train.is_lazy:
             logging.info("Using DynamicBucketingSampler.")
             train_sampler = DynamicBucketingSampler(
                 cuts_train,
@@ -183,6 +184,15 @@ class TtsDataModule:
                 num_buckets=self.args.num_buckets,
                 buffer_size=self.args.num_buckets * 2000,
                 shuffle_buffer_size=self.args.num_buckets * 5000,
+                drop_last=self.args.drop_last,
+            )
+        elif bucket and len(cuts_train) >= self.args.num_buckets:
+            logging.info("Using BucketingSampler.")
+            train_sampler = BucketingSampler(
+                cuts_train,
+                max_duration=self.args.max_duration,
+                shuffle=self.args.shuffle,
+                num_buckets=self.args.num_buckets,
                 drop_last=self.args.drop_last,
             )
         else:
@@ -225,17 +235,22 @@ class TtsDataModule:
             else PrecomputedFeatures(),
             return_cuts=self.args.return_cuts,
         )
-        dev_sampler = DynamicBucketingSampler(
-            cuts_valid,
-            max_duration=self.args.max_duration,
-            shuffle=False,
+        sampler = SimpleCutSampler
+        if self.args.bucketing_sampler:
+            if cuts_valid.is_lazy:
+                sampler = DynamicBucketingSampler
+            else:
+                # Sorting reduces padding and works even with one cut.
+                cuts_valid = cuts_valid.sort_by_duration()
+        dev_sampler = sampler(
+            cuts_valid, max_duration=self.args.max_duration, shuffle=False
         )
         logging.info("About to create valid dataloader")
         dev_dl = DataLoader(
             validate,
             sampler=dev_sampler,
             batch_size=None,
-            num_workers=2,
+            num_workers=min(self.args.num_workers, 2),
             persistent_workers=False,
         )
 

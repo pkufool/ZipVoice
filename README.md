@@ -261,6 +261,9 @@ If you have trouble connecting to HuggingFace when downloading the pre-trained m
 
 See the [egs](egs) directory for training, fine-tuning and evaluation examples.
 
+To train a voice from recordings of one speaker and synthesize from text alone,
+follow the [single-speaker recipe](egs/zipvoice/README.md#single-speaker-training).
+
 ## Production Deployment
 
 ### NVIDIA Triton GPU Runtime

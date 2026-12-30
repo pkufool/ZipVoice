@@ -32,8 +32,10 @@ from zipvoice.utils.common import (
 )
 
 
-class ZipVoice(nn.Module):
-    """The ZipVoice model."""
+class ZipVoiceBase(nn.Module):
+    """Shared text encoder and flow-matching decoder for ZipVoice models."""
+
+    use_speech_condition: bool
 
     def __init__(
         self,
@@ -93,7 +95,7 @@ class ZipVoice(nn.Module):
         super().__init__()
 
         self.fm_decoder = TTSZipformer(
-            in_dim=feat_dim * 3,
+            in_dim=feat_dim * (3 if self.use_speech_condition else 2),
             out_dim=feat_dim,
             downsampling_factor=fm_decoder_downsampling_factor,
             num_encoder_layers=fm_decoder_num_layers,
@@ -137,7 +139,7 @@ class ZipVoice(nn.Module):
         t: torch.Tensor,
         xt: torch.Tensor,
         text_condition: torch.Tensor,
-        speech_condition: torch.Tensor,
+        speech_condition: Optional[torch.Tensor] = None,
         padding_mask: Optional[torch.Tensor] = None,
         guidance_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -149,8 +151,8 @@ class ZipVoice(nn.Module):
                 embeddings and noisy acoustic features.
             text_condition: the text condition embeddings, with the
                 shape (batch, seq_len, emb_dim).
-            speech_condition: the speech condition embeddings, with the
-                shape (batch, seq_len, emb_dim).
+            speech_condition: prompt features of shape (batch, seq_len, emb_dim),
+                omitted for single-speaker models.
             padding_mask: The mask for padding, True means masked
                 position, with the shape (N, T).
             guidance_scale: The guidance scale in classifier-free guidance,
@@ -160,7 +162,13 @@ class ZipVoice(nn.Module):
             predicted velocity, with the shape (batch, seq_len, emb_dim).
         """
 
-        xt = torch.cat([xt, text_condition, speech_condition], dim=2)
+        if speech_condition is None:
+            # Downsampling can mix a partial final block with padded frames.
+            if padding_mask is not None:
+                xt = xt.masked_fill(padding_mask.unsqueeze(-1), 0)
+            xt = torch.cat([xt, text_condition], dim=2)
+        else:
+            xt = torch.cat([xt, text_condition, speech_condition], dim=2)
 
         assert t.dim() in (0, 3)
         # Handle t with the shape (N, 1, 1):
@@ -196,20 +204,26 @@ class ZipVoice(nn.Module):
             embed: the text embeddings, shape (batch, seq_len, emb_dim).
             tokens_lens: the length of each token sequence, shape (batch,).
         """
-        device = (
-            self.device if isinstance(self, DDP) else next(self.parameters()).device
-        )
+        device = self.embed.weight.device
         tokens_padded = pad_labels(tokens, pad_id=self.pad_id, device=device)  # (B, S)
         embed = self.embed(tokens_padded)  # (B, S, C)
         tokens_lens = torch.tensor(
             [len(token) for token in tokens], dtype=torch.int64, device=device
         )
-        tokens_padding_mask = make_pad_mask(tokens_lens, embed.shape[1])  # (B, S)
+        tokens_padding_mask = (
+            torch.arange(embed.size(1), device=device) >= tokens_lens[:, None]
+        )
 
         embed = self.text_encoder(
             x=embed, t=None, padding_mask=tokens_padding_mask
         )  # (B, S, C)
         return embed, tokens_lens
+
+
+class ZipVoice(ZipVoiceBase):
+    """Zero-shot ZipVoice with a speech prompt."""
+
+    use_speech_condition = True
 
     def forward_text_condition(
         self,
