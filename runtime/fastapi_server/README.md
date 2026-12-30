@@ -84,7 +84,64 @@ docker run --rm -it \
   zipvoice-fastapi:latest
 ```
 
-## 4. 调用示例
+## 4. 直接启动（非 Docker）
+
+如果不使用 Docker，也可以在本地环境直接运行服务。
+
+### 4.1 安装系统依赖
+
+```bash
+# Ubuntu / Debian
+sudo apt-get update && sudo apt-get install -y ffmpeg libsndfile1 espeak-ng
+
+# macOS
+brew install ffmpeg libsndfile espeak
+```
+
+### 4.2 安装 Python 依赖
+
+在仓库根目录执行：
+
+```bash
+pip install -r requirements.txt
+pip install -r runtime/fastapi_server/requirements.fastapi.txt
+```
+
+### 4.3 下载模型
+
+从 Hugging Face 下载模型到本地目录，例如 `models/zipvoice_distill`：
+
+```bash
+# 安装 huggingface_hub（requirements.txt 已包含）
+huggingface-cli download k2-fsa/zipvoice models/zipvoice_distill --local-dir .
+```
+
+或手动下载以下文件到 `models/zipvoice_distill/`：
+
+- `model.pt`
+- `model.json`
+- `tokens.txt`
+
+### 4.4 启动服务
+
+```bash
+# 设置环境变量
+export PYTHONPATH=$(pwd)
+export ZIPVOICE_MODEL_NAME=zipvoice_distill
+export ZIPVOICE_MODEL_DIR=models/zipvoice_distill
+export ZIPVOICE_DEVICE=cpu          # 有 GPU 可改为 cuda
+export ZIPVOICE_MAX_CONCURRENCY=2
+export ZIPVOICE_NUM_THREADS=4
+
+# 启动
+uvicorn runtime.fastapi_server.app:APP --host 0.0.0.0 --port 8000 --workers 1
+```
+
+如果使用基础模型，将 `ZIPVOICE_MODEL_NAME` 改为 `zipvoice`，`ZIPVOICE_MODEL_DIR` 指向对应目录即可。
+
+## 5. 调用示例
+
+### 5.1 curl
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/v1/clone" \
@@ -100,7 +157,132 @@ curl -X POST "http://127.0.0.1:8000/v1/clone" \
   --output result.wav
 ```
 
-## 5. 关键环境变量
+### 5.2 Python (requests)
+
+基础调用：
+
+```python
+import requests
+
+url = "http://127.0.0.1:8000/v1/clone"
+
+with open("prompt.wav", "rb") as f:
+    resp = requests.post(
+        url,
+        files={"prompt_wav": ("prompt.wav", f, "audio/wav")},
+        data={
+            "prompt_text": "I am a prompt.",
+            "text": "I am the target sentence.",
+            "num_step": 8,
+            "guidance_scale": 3.0,
+            "speed": 1.0,
+            "t_shift": 0.5,
+            "max_duration": 100,
+            "remove_long_sil": "false",
+        },
+    )
+
+resp.raise_for_status()
+
+# 响应头中的性能指标
+print(f"耗时: {resp.headers['X-ZipVoice-Elapsed-S']}s")
+print(f"RTF: {resp.headers['X-ZipVoice-RTF']}")
+print(f"音频时长: {resp.headers['X-ZipVoice-Wav-Seconds']}s")
+
+# 保存音频
+with open("result.wav", "wb") as f:
+    f.write(resp.content)
+```
+
+封装为函数：
+
+```python
+import requests
+
+
+def clone_voice(
+    server: str,
+    prompt_wav_path: str,
+    prompt_text: str,
+    text: str,
+    output_path: str = "result.wav",
+    **kwargs,
+) -> dict:
+    """调用 ZipVoice 语音克隆服务，返回性能指标。
+
+    Args:
+        server: 服务地址，如 "http://127.0.0.1:8000"
+        prompt_wav_path: 参考音频文件路径
+        prompt_text: 参考音频对应文本
+        text: 要合成的目标文本
+        output_path: 输出音频保存路径
+        **kwargs: 可选参数 (num_step, guidance_scale, speed, t_shift,
+                  max_duration, remove_long_sil)
+
+    Returns:
+        包含 elapsed_s, rtf, wav_seconds 的字典
+    """
+    with open(prompt_wav_path, "rb") as f:
+        resp = requests.post(
+            f"{server}/v1/clone",
+            files={"prompt_wav": (prompt_wav_path, f, "audio/wav")},
+            data={
+                "prompt_text": prompt_text,
+                "text": text,
+                **{k: str(v) for k, v in kwargs.items()},
+            },
+        )
+
+    resp.raise_for_status()
+
+    with open(output_path, "wb") as f:
+        f.write(resp.content)
+
+    return {
+        "elapsed_s": float(resp.headers["X-ZipVoice-Elapsed-S"]),
+        "rtf": float(resp.headers["X-ZipVoice-RTF"]),
+        "wav_seconds": float(resp.headers["X-ZipVoice-Wav-Seconds"]),
+    }
+
+
+# 使用示例
+metrics = clone_voice(
+    server="http://127.0.0.1:8000",
+    prompt_wav_path="prompt.wav",
+    prompt_text="I am a prompt.",
+    text="I am the target sentence.",
+    output_path="result.wav",
+    num_step=8,
+    guidance_scale=3.0,
+    speed=1.0,
+)
+print(metrics)
+```
+
+使用流式写入处理大音频：
+
+```python
+import requests
+
+url = "http://127.0.0.1:8000/v1/clone"
+
+with open("prompt.wav", "rb") as f:
+    with requests.post(
+        url,
+        files={"prompt_wav": ("prompt.wav", f, "audio/wav")},
+        data={
+            "prompt_text": "I am a prompt.",
+            "text": "I am a very long target sentence.",
+        },
+        stream=True,
+    ) as resp:
+        resp.raise_for_status()
+        with open("result.wav", "wb") as out:
+            for chunk in resp.iter_content(chunk_size=8192):
+                out.write(chunk)
+```
+
+## 6. 关键环境变量
 
 - `ZIPVOICE_MODEL_NAME`: `zipvoice` 或 `zipvoice_distill`
 - `ZIPVOICE_MODEL_DIR`: 模型目录（Docker 中默认 `/opt/zipvoice_model`）
