@@ -20,7 +20,7 @@ import json
 import logging
 import math
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import Iterator, Optional, Tuple
 
 import safetensors.torch
 import soundfile as sf
@@ -28,9 +28,9 @@ import torch
 from lhotse.utils import fix_random_seed
 
 from zipvoice.bin.infer_zipvoice import get_vocoder
-from zipvoice.models.zipvoice_single import ZipVoiceSingle
+from zipvoice.models.zipvoice_simple import ZipVoiceSimple
 from zipvoice.tokenizer.tokenizer import Tokenizer, get_tokenizer
-from zipvoice.utils.checkpoint import load_checkpoint
+from zipvoice.utils.checkpoint import check_speaker_mapping, load_checkpoint
 from zipvoice.utils.feature import VocosFbankConfig
 from zipvoice.utils.infer import (
     batchify_tokens,
@@ -41,7 +41,7 @@ from zipvoice.utils.infer import (
 
 def get_parser():
     parser = argparse.ArgumentParser(
-        description="Synthesize speech from a trained single-speaker ZipVoice model.",
+        description="Synthesize speech from text and a ZipVoice Simple speaker ID.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -59,9 +59,17 @@ def get_parser():
         help="Local Vocos directory. Otherwise use charactr/vocos-mel-24khz.",
     )
     inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "--list-speakers",
+        action="store_true",
+        help="List training speaker IDs and exit.",
+    )
     inputs.add_argument("--text", help="Text to synthesize.")
     inputs.add_argument(
-        "--test-list", type=Path, help="TSV with one name and text per line."
+        "--test-list", type=Path, help="TSV with name, text and optional speaker ID."
+    )
+    parser.add_argument(
+        "--speaker-id", help="Training speaker label, unless supplied in the TSV."
     )
     parser.add_argument(
         "--res-wav-path",
@@ -78,7 +86,7 @@ def get_parser():
     parser.add_argument(
         "--frames-per-token",
         type=float,
-        help="Override the training set's mean acoustic frames per token.",
+        help="Override the speaker's mean acoustic frames per token.",
     )
     parser.add_argument(
         "--tokenizer",
@@ -120,22 +128,31 @@ def get_parser():
     return parser
 
 
-def read_inputs(args: argparse.Namespace) -> Iterator[Tuple[Path, str]]:
-    """Yield the output path and transcript for each requested WAV."""
+def read_inputs(args: argparse.Namespace) -> Iterator[Tuple[Path, str, Optional[str]]]:
+    """Yield output path, transcript and speaker label for each requested WAV."""
     if args.text is not None:
-        yield args.res_wav_path, args.text
+        yield args.res_wav_path, args.text, args.speaker_id
         return
 
     seen = set()
     with args.test_list.open(encoding="utf-8") as f:
         for line_no, line in enumerate(f, 1):
-            name, _, text = line.rstrip("\r\n").partition("\t")
-            if not name or Path(name).name != name or not text.strip() or "\t" in text:
-                raise ValueError(f"{args.test_list}:{line_no}: expected name<TAB>text")
+            name, _, rest = line.rstrip("\r\n").partition("\t")
+            text, sep, speaker = rest.partition("\t")
+            if (
+                not name
+                or Path(name).name != name
+                or not text.strip()
+                or (sep and not speaker.strip())
+                or "\t" in speaker
+            ):
+                raise ValueError(
+                    f"{args.test_list}:{line_no}: expected name<TAB>text[<TAB>speaker]"
+                )
             if name in seen:
                 raise ValueError(f"Duplicate output name: {name}")
             seen.add(name)
-            yield args.res_dir / f"{name}.wav", text
+            yield args.res_dir / f"{name}.wav", text, speaker.strip() or args.speaker_id
     if not seen:
         raise ValueError(f"Empty test list: {args.test_list}")
 
@@ -143,7 +160,7 @@ def read_inputs(args: argparse.Namespace) -> Iterator[Tuple[Path, str]]:
 @torch.inference_mode()
 def generate_sentence(
     text: str,
-    model: ZipVoiceSingle,
+    model: ZipVoiceSimple,
     vocoder: torch.nn.Module,
     tokenizer: Tokenizer,
     frames_per_token: float,
@@ -153,6 +170,7 @@ def generate_sentence(
     t_shift: float = 0.5,
     feat_scale: float = 0.1,
     max_duration: float = 100,
+    speaker_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Synthesize text in duration-bounded batches and return mono audio (1, samples)."""
     sampling_rate = VocosFbankConfig.sampling_rate
@@ -179,6 +197,11 @@ def generate_sentence(
         features, lengths = model.sample(
             tokens=batch,
             durations=durations,
+            speaker_ids=(
+                torch.full((len(batch),), speaker_id)
+                if speaker_id is not None
+                else None
+            ),
             speed=speed,
             num_step=num_step,
             guidance_scale=guidance_scale,
@@ -202,46 +225,69 @@ def main():
     args = parser.parse_args()
     with (args.model_dir / "model.json").open() as f:
         config = json.load(f)
-    defaults = config.get("inference", {})
-    for key in ("frames_per_token", "tokenizer", "lang", "feat_scale"):
+    defaults = config["inference"]
+    speaker_to_id = defaults["speaker_to_id"]
+    num_speakers = config["model"]["num_speakers"]
+    if max(1, len(speaker_to_id)) != num_speakers:
+        parser.error("Speaker mapping in model.json does not match num_speakers")
+    if args.list_speakers:
+        if speaker_to_id:
+            for speaker in sorted(speaker_to_id):
+                print(speaker)
+        else:
+            print("Single unlabeled voice. Omit --speaker-id.")
+        return
+    for key in ("tokenizer", "lang", "feat_scale"):
         if getattr(args, key) is None:
-            setattr(args, key, defaults.get(key))
-    if args.frames_per_token is None:
-        parser.error(
-            "Provide --frames-per-token for a model without training statistics"
-        )
-    if args.feat_scale is None:
-        args.feat_scale = 0.1
-    for key in ("frames_per_token", "speed", "feat_scale", "max_duration"):
+            setattr(args, key, defaults[key])
+    for key in ("speed", "feat_scale", "max_duration"):
         value = getattr(args, key)
         if not math.isfinite(value) or value <= 0:
             parser.error(f"--{key.replace('_', '-')} must be positive and finite")
 
     torch.set_num_threads(args.num_thread)
     fix_random_seed(args.seed)
-    tokenizer = get_tokenizer(
-        args.tokenizer or "simple", args.model_dir / "tokens.txt", args.lang or "en-us"
-    )
-    model = ZipVoiceSingle(
+    tokenizer = get_tokenizer(args.tokenizer, args.model_dir / "tokens.txt", args.lang)
+    model = ZipVoiceSimple(
         **config["model"], vocab_size=tokenizer.vocab_size, pad_id=tokenizer.pad_id
     )
     checkpoint = args.model_dir / args.checkpoint_name
     if checkpoint.suffix == ".safetensors":
         safetensors.torch.load_model(model, str(checkpoint))
     else:
-        load_checkpoint(checkpoint, model=model, strict=True)
+        metadata = load_checkpoint(checkpoint, model=model, strict=True)
+        check_speaker_mapping(metadata, speaker_to_id)
+        del metadata
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device).eval()
-    vocoder = get_vocoder(args.vocoder_path).to(device).eval()
-    logging.info(f"Using {device}, {args.frames_per_token:.3f} frames per token")
-    for path, text in read_inputs(args):
+    vocoder = None
+    for path, text, speaker in read_inputs(args):
+        if speaker is None and num_speakers > 1:
+            parser.error("Provide --speaker-id or a speaker ID in each TSV row")
+        if speaker is not None and speaker not in speaker_to_id:
+            parser.error(f"Unknown speaker ID {speaker!r}. See --list-speakers.")
+        rate = args.frames_per_token
+        if rate is None:
+            rate = (
+                defaults["frames_per_token_by_speaker"][speaker]
+                if speaker is not None
+                else defaults["frames_per_token"]
+            )
+        if not math.isfinite(rate) or rate <= 0:
+            parser.error("Provide a positive finite --frames-per-token")
+        if vocoder is None:
+            vocoder = get_vocoder(args.vocoder_path).to(device).eval()
+        logging.info(
+            f"Using {device}, speaker {speaker!r}, {rate:.3f} frames per token"
+        )
         wav = generate_sentence(
             text=text,
             model=model,
             vocoder=vocoder,
             tokenizer=tokenizer,
-            frames_per_token=args.frames_per_token,
+            frames_per_token=rate,
+            speaker_id=speaker_to_id[speaker] if num_speakers > 1 else None,
             speed=args.speed,
             num_step=args.num_step,
             guidance_scale=args.guidance_scale,

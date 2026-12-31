@@ -261,8 +261,10 @@ If you have trouble connecting to HuggingFace when downloading the pre-trained m
 
 See the [egs](egs) directory for training, fine-tuning and evaluation examples.
 
-To train a voice from recordings of one speaker and synthesize from text alone,
-follow the [single-speaker recipe](egs/zipvoice/README.md#single-speaker-training).
+**ZipVoice** clones a voice from a speech prompt. **ZipVoice Simple** learns one
+or more voices from the training set and synthesizes speech from text and a
+speaker ID. See the [fixed-speaker recipe](egs/zipvoice/README.md#zipvoice-simple)
+for LibriTTS and custom data.
 
 ## Production Deployment
 

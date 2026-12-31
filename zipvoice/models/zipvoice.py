@@ -152,7 +152,7 @@ class ZipVoiceBase(nn.Module):
             text_condition: the text condition embeddings, with the
                 shape (batch, seq_len, emb_dim).
             speech_condition: prompt features of shape (batch, seq_len, emb_dim),
-                omitted for single-speaker models.
+                omitted for fixed-speaker models.
             padding_mask: The mask for padding, True means masked
                 position, with the shape (N, T).
             guidance_scale: The guidance scale in classifier-free guidance,

@@ -16,23 +16,34 @@
 # limitations under the License.
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
 from zipvoice.models.zipvoice import ZipVoiceBase
 
 
-class ZipVoiceSingle(ZipVoiceBase):
-    """ZipVoice conditioned only on text, trained on one speaker."""
+class ZipVoiceSimple(ZipVoiceBase):
+    """Prompt-free ZipVoice for one or more speakers from the training set."""
 
     use_speech_condition = False
+
+    def __init__(self, *args, num_speakers: int = 1, **kwargs):
+        super().__init__(*args, **kwargs)
+        if num_speakers < 1:
+            raise ValueError("num_speakers must be positive")
+        self.speaker_embed = (
+            torch.nn.Embedding(num_speakers, self.feat_dim)
+            if num_speakers > 1
+            else None
+        )
 
     def forward_text_condition(
         self,
         tokens: List[List[int]],
         features_lens: torch.Tensor,
         num_frames: int,
+        speaker_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Expand token embeddings uniformly over each utterance.
 
@@ -40,6 +51,7 @@ class ZipVoiceSingle(ZipVoiceBase):
             tokens: Non-empty token ID sequences.
             features_lens: Frame counts before padding, shape (B,).
             num_frames: Padded batch width T.
+            speaker_ids: Speaker embedding indices (B,) for multi-speaker models.
 
         Returns:
             Frame-level embeddings (B, T, F) and a boolean padding mask (B, T).
@@ -47,6 +59,15 @@ class ZipVoiceSingle(ZipVoiceBase):
         if not tokens or not all(tokens):
             raise ValueError("Each utterance must have at least one token")
         embed, tokens_lens = self.forward_text_embed(tokens)
+        if self.speaker_embed is not None:
+            if speaker_ids is None or speaker_ids.shape != (len(tokens),):
+                raise ValueError("Expected one speaker ID per utterance")
+            # Guidance drops the combined text and speaker condition together.
+            speaker = self.speaker_embed(speaker_ids.to(embed.device))
+            embed = embed + speaker[:, None, :].to(embed.dtype)
+        elif speaker_ids is not None:
+            raise ValueError("Omit speaker_ids for a single-speaker model")
+
         frames = torch.arange(num_frames, device=embed.device)
         padding_mask = frames >= features_lens[:, None]
         # Distribute the remainder across tokens instead of padding the last frames.
@@ -63,6 +84,7 @@ class ZipVoiceSingle(ZipVoiceBase):
         noise: torch.Tensor,
         t: torch.Tensor,
         condition_drop_ratio: float = 0.0,
+        speaker_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute the flow-matching loss over all non-padding frames.
 
@@ -72,13 +94,14 @@ class ZipVoiceSingle(ZipVoiceBase):
             features_lens: Number of valid frames per utterance (B,).
             noise: Initial noise with the same shape as features.
             t: Interpolation times (B, 1, 1).
-            condition_drop_ratio: Probability of dropping text for guidance.
+            condition_drop_ratio: Probability of dropping conditioning for guidance.
+            speaker_ids: Speaker embedding indices (B,) for multi-speaker models.
 
         Returns:
             Mean squared velocity error.
         """
         condition, padding_mask = self.forward_text_condition(
-            tokens, features_lens, features.size(1)
+            tokens, features_lens, features.size(1), speaker_ids
         )
         if condition_drop_ratio > 0:
             drop = torch.rand(len(tokens), 1, 1, device=features.device)
@@ -102,6 +125,7 @@ class ZipVoiceSingle(ZipVoiceBase):
         guidance_scale: float = 1.0,
         speed: float = 1.0,
         t_shift: float = 0.5,
+        speaker_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Generate acoustic features without a reference recording.
 
@@ -112,6 +136,7 @@ class ZipVoiceSingle(ZipVoiceBase):
             guidance_scale: Classifier-free guidance strength, zero disables it.
             speed: Speech rate multiplier. Values above one shorten the output.
             t_shift: Time schedule shift for the Euler solver.
+            speaker_ids: Speaker embedding indices (B,) for multi-speaker models.
 
         Returns:
             Generated features (B, T, F) and their unpadded frame counts (B,).
@@ -130,7 +155,7 @@ class ZipVoiceSingle(ZipVoiceBase):
         num_frames = int(lengths.max())
         lengths = lengths.to(self.embed.weight.device)
         condition, padding_mask = self.forward_text_condition(
-            tokens, lengths, num_frames
+            tokens, lengths, num_frames, speaker_ids
         )
         features = self.solver.sample(
             x=torch.randn_like(condition),

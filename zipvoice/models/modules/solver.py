@@ -55,7 +55,7 @@ class DiffusionModel(torch.nn.Module):
             text_condition: The text_condition of the diffision model, with
                 the shape (batch, seq_len, emb_dim).
             speech_condition: Prompt features (batch, seq_len, emb_dim), or
-                None for single-speaker synthesis.
+                None for fixed-speaker synthesis.
             padding_mask: The mask for padding; True means masked position, with the
                 shape (batch, seq_len).
             guidance_scale: The scale of classifier-free guidance, a float or a tensor
@@ -199,7 +199,7 @@ class EulerSolver:
             text_condition: The text condition of the diffision mode, with the
                 shape (batch, seq_len, emb_dim).
             speech_condition: Prompt features (batch, seq_len, emb_dim), or
-                None for single-speaker synthesis.
+                None for fixed-speaker synthesis.
             padding_mask: The mask for padding; True means masked position, with the
                 shape (batch, seq_len).
             num_step: The number of ODE steps.

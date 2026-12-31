@@ -39,7 +39,7 @@ import torch
 from zipvoice.models.zipvoice import ZipVoice
 from zipvoice.models.zipvoice_dialog import ZipVoiceDialog, ZipVoiceDialogStereo
 from zipvoice.models.zipvoice_distill import ZipVoiceDistill
-from zipvoice.models.zipvoice_single import ZipVoiceSingle
+from zipvoice.models.zipvoice_simple import ZipVoiceSimple
 from zipvoice.tokenizer.tokenizer import SimpleTokenizer
 from zipvoice.utils.checkpoint import (
     average_checkpoints_with_averaged_model,
@@ -94,7 +94,7 @@ def get_parser():
         default="zipvoice",
         choices=[
             "zipvoice",
-            "zipvoice_single",
+            "zipvoice_simple",
             "zipvoice_distill",
             "zipvoice_dialog",
             "zipvoice_dialog_stereo",
@@ -119,7 +119,7 @@ def main():
     # Any tokenizer can be used here.
     # Use SimpleTokenizer for simplicity.
     tokenizer = SimpleTokenizer(token_file=params.exp_dir / "tokens.txt")
-    if params.model_name in ["zipvoice", "zipvoice_single", "zipvoice_distill"]:
+    if params.model_name in ["zipvoice", "zipvoice_simple", "zipvoice_distill"]:
         tokenizer_config = {
             "vocab_size": tokenizer.vocab_size,
             "pad_id": tokenizer.pad_id,
@@ -145,8 +145,8 @@ def main():
             **model_config["model"],
             **tokenizer_config,
         )
-    elif params.model_name == "zipvoice_single":
-        model = ZipVoiceSingle(
+    elif params.model_name == "zipvoice_simple":
+        model = ZipVoiceSimple(
             **model_config["model"],
             **tokenizer_config,
         )
@@ -187,15 +187,6 @@ def main():
             "Calculating the averaged model over iteration checkpoints"
             f" from {filename_start} (excluded) to {filename_end}"
         )
-        model.to(params.device)
-        model.load_state_dict(
-            average_checkpoints_with_averaged_model(
-                filename_start=filename_start,
-                filename_end=filename_end,
-                device=params.device,
-            ),
-            strict=True,
-        )
     else:
         assert params.avg > 0, params.avg
         start = params.epoch - params.avg
@@ -206,22 +197,30 @@ def main():
             f"Calculating the averaged model over epoch range from "
             f"{start} (excluded) to {params.epoch}"
         )
-        model.to(params.device)
-        model.load_state_dict(
-            average_checkpoints_with_averaged_model(
-                filename_start=filename_start,
-                filename_end=filename_end,
-                device=params.device,
-            ),
-            strict=True,
-        )
     if params.iter > 0:
         filename = params.exp_dir / f"iter-{params.iter}-avg-{params.avg}.pt"
     else:
         filename = params.exp_dir / f"epoch-{params.epoch}-avg-{params.avg}.pt"
 
+    speaker_to_id = (
+        model_config["inference"]["speaker_to_id"]
+        if params.model_name == "zipvoice_simple"
+        else None
+    )
+    model.load_state_dict(
+        average_checkpoints_with_averaged_model(
+            filename_start=filename_start,
+            filename_end=filename_end,
+            device=params.device,
+            speaker_to_id=speaker_to_id,
+        ),
+        strict=True,
+    )
     logging.info(f"Saving the averaged checkpoint to {filename}")
-    torch.save({"model": model.state_dict()}, filename)
+    checkpoint = {"model": model.state_dict()}
+    if speaker_to_id is not None:
+        checkpoint["speaker_to_id"] = speaker_to_id
+    torch.save(checkpoint, filename)
 
     num_param = sum([p.numel() for p in model.parameters()])
     logging.info(f"Number of model parameters: {num_param}")

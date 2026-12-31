@@ -8,14 +8,20 @@ import numpy as np
 import pytest
 import soundfile as sf
 import torch
-from lhotse import Recording, SupervisionSegment
+from lhotse import CutSet, Recording, SupervisionSegment
 
-from zipvoice.bin import infer_zipvoice_single as infer
-from zipvoice.bin.train_zipvoice import get_frames_per_token, get_parser, main
+from zipvoice.bin import infer_zipvoice_simple as infer
+from zipvoice.bin.train_zipvoice import (
+    get_parser,
+    get_speaker_stats,
+    main,
+    split_libritts_cuts,
+)
 from zipvoice.models.modules.solver import DiffusionModel
 from zipvoice.models.zipvoice import ZipVoice
-from zipvoice.models.zipvoice_single import ZipVoiceSingle
+from zipvoice.models.zipvoice_simple import ZipVoiceSimple
 from zipvoice.tokenizer.tokenizer import SimpleTokenizer
+from zipvoice.utils.checkpoint import check_speaker_mapping
 
 RECIPE = Path(__file__).resolve().parents[1] / "egs" / "zipvoice"
 
@@ -38,9 +44,9 @@ def config():
     return config
 
 
-@pytest.mark.parametrize("single_speaker", [False, True])
-def test_data_options_are_independent_of_speaker_mode(single_speaker, monkeypatch):
-    parser = get_parser(single_speaker)
+@pytest.mark.parametrize("fixed_speakers", [False, True])
+def test_data_options_are_independent_of_speaker_mode(fixed_speakers, monkeypatch):
+    parser = get_parser(fixed_speakers)
     defaults = parser.parse_args([])
     assert defaults.dataset == "emilia"
     assert defaults.tokenizer == "emilia"
@@ -58,12 +64,12 @@ def test_data_options_are_independent_of_speaker_mode(single_speaker, monkeypatc
 
     monkeypatch.setattr(sys, "argv", ["train", "--dataset", "custom"])
     with pytest.raises(SystemExit) as exc:
-        main(single_speaker)
+        main(fixed_speakers)
     assert exc.value.code == 2
 
 
 def test_loss_and_padding(config):
-    model = ZipVoiceSingle(**config["model"]).eval()
+    model = ZipVoiceSimple(**config["model"]).eval()
     assert model.fm_decoder.in_proj.in_features == 2 * model.feat_dim
     tokens = [[1, 2], [3, 4, 5]]
     lengths = torch.tensor([5, 8])
@@ -85,7 +91,7 @@ def test_loss_and_padding(config):
 
 @pytest.mark.parametrize("guidance_scale", [0.0, 1.0])
 def test_sample(config, guidance_scale):
-    model = ZipVoiceSingle(**config["model"]).eval()
+    model = ZipVoiceSimple(**config["model"]).eval()
     features, lengths = model.sample(
         [[1, 2], [3]],
         torch.tensor([9.1, 6.0]),
@@ -102,6 +108,39 @@ def test_sample(config, guidance_scale):
         model.sample([[]], [3])
     with pytest.raises(ValueError, match="one duration"):
         model.sample([[1], [2]], [3])
+
+
+def test_fixed_speaker_conditioning(config):
+    model = ZipVoiceSimple(**config["model"], num_speakers=3).eval()
+    tokens = [[1, 2], [1, 2]]
+    lengths = torch.tensor([5, 8])
+    ids = torch.tensor([2, 0])
+    condition, mask = model.forward_text_condition(tokens, lengths, 8, ids)
+    assert not condition[mask].any()
+    weights = model.speaker_embed.weight
+    torch.testing.assert_close(
+        condition[0, 0] - condition[1, 0], weights[2] - weights[0]
+    )
+
+    features = torch.randn_like(condition)
+    args = (tokens, features, lengths, torch.randn_like(features), torch.rand(2, 1, 1))
+    loss = model(*args, speaker_ids=ids)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert weights.grad.abs().sum(dim=1).gt(0).tolist() == [True, False, True]
+    torch.testing.assert_close(
+        model(*args, speaker_ids=ids, condition_drop_ratio=1.0),
+        model(*args, speaker_ids=ids.flip(0), condition_drop_ratio=1.0),
+    )
+
+    def sample(speaker_ids):
+        torch.manual_seed(0)
+        return model.sample(tokens, lengths, num_step=2, speaker_ids=speaker_ids)[0]
+
+    assert not torch.allclose(sample(ids), sample(ids.flip(0)))
+    for invalid in (None, ids[:1], ids[:, None]):
+        with pytest.raises(ValueError, match="one speaker ID"):
+            sample(invalid)
 
 
 def test_guidance_with_and_without_speech(config):
@@ -144,13 +183,21 @@ def test_training_rate_and_validation(tmp_path):
 
     train = [cut("first", 1.024, [1, 2]), cut("second", 2.048, [1])]
     dev = [cut("dev", 1.024, [1])]
-    assert get_frames_per_token(train, dev) == 96
-    with pytest.raises(ValueError, match="same speaker"):
-        get_frames_per_token(train, [cut("other", 1.0, [1], "b")])
+    assert get_speaker_stats(train, dev) == (96, {"a": 96})
+    other = cut("other", 1.024, [1, 2], "b")
+    with pytest.raises(ValueError, match="absent from training"):
+        get_speaker_stats(train, [other])
+    with pytest.raises(ValueError, match="unlabeled"):
+        get_speaker_stats(train + [cut("missing", 1.0, [1], None)], dev)
     with pytest.raises(ValueError, match="in-vocabulary"):
-        get_frames_per_token(train, [cut("unknown", 1.0, [])])
+        get_speaker_stats(train, [cut("unknown", 1.0, [])])
     with pytest.raises(ValueError, match="No train cuts"):
-        get_frames_per_token([], dev)
+        get_speaker_stats([], dev)
+
+    train_cuts, dev_cuts = split_libritts_cuts(CutSet.from_cuts(train + [other]))
+    assert list(train_cuts.ids) == ["first", "other"]
+    assert list(dev_cuts.ids) == ["second"]
+    assert get_speaker_stats(train_cuts, dev_cuts) == (48, {"a": 48, "b": 48})
 
 
 def test_long_text_and_unknown_tokens(tmp_path):
@@ -161,6 +208,7 @@ def test_long_text_and_unknown_tokens(tmp_path):
     class Model:
         def sample(self, tokens, durations, **kwargs):
             assert max(map(len, tokens)) <= 3
+            assert kwargs["speaker_ids"].tolist() == [2] * len(tokens)
             features = torch.tensor([seq[0] for seq in tokens])[:, None, None] / 10
             return features.expand(-1, int(durations.max()), 1), durations.long()
 
@@ -175,6 +223,7 @@ def test_long_text_and_unknown_tokens(tmp_path):
             Vocoder(),
             tokenizer,
             frames_per_token=30,
+            speaker_id=2,
             max_duration=1.0,
             feat_scale=1.0,
         )
@@ -186,20 +235,28 @@ def test_long_text_and_unknown_tokens(tmp_path):
         generate("xyz")
 
 
-def test_recipe_and_text_only_inference(tmp_path, config, monkeypatch):
+@pytest.mark.parametrize("multi_speaker", [False, True])
+def test_recipe_and_inference(tmp_path, config, monkeypatch, capsys, multi_speaker):
     raw = tmp_path / "raw"
     raw.mkdir()
     for split, text in [("train", "aa b"), ("dev", "ba")]:
         path = raw / f"{split}.wav"
         sf.write(path, np.zeros(24576), 24000)  # 96 frames
-        (raw / f"single_{split}.tsv").write_text(f"{split}\t{text}\t{path}\n")
+        row = f"{split}\t{text}\t{path}"
+        if multi_speaker:
+            row += "\treader"
+            if split == "train":
+                other = raw / "other.wav"
+                sf.write(other, np.zeros(49152), 24000)
+                row += f"\nother\tab\t{other}\t0\t1.024\t0019"
+        (raw / f"simple_{split}.tsv").write_text(row + "\n")
     model_config = tmp_path / "tiny.json"
     model_config.write_text(json.dumps(config))
     exp = tmp_path / "exp"
     subprocess.run(
         [
             "bash",
-            "run_single.sh",
+            "run_simple.sh",
             "--data-dir",
             str(tmp_path),
             "--exp-dir",
@@ -226,7 +283,7 @@ def test_recipe_and_text_only_inference(tmp_path, config, monkeypatch):
         check=True,
     )
     metadata = json.loads((exp / "model.json").read_text())["inference"]
-    assert metadata["frames_per_token"] == 24
+    assert metadata["frames_per_token"] == (32 if multi_speaker else 24)
     assert metadata["tokenizer"] == "simple"
     assert not (exp / "checkpoint-4.pt").exists()
     assert not list(exp.glob("epoch-*.pt"))
@@ -239,16 +296,37 @@ def test_recipe_and_text_only_inference(tmp_path, config, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     output = tmp_path / "audio"
     test_list = tmp_path / "test.tsv"
-    test_list.write_text("one\ta\ntwo\tbb\n")
+    cli = [
+        "infer_zipvoice_simple",
+        "--model-dir",
+        str(exp),
+        "--checkpoint-name",
+        "iter-3-avg-2.pt",
+    ]
+    mapping = {"0019": 0, "reader": 1} if multi_speaker else {}
+    checkpoint = torch.load(exp / cli[-1], map_location="cpu", weights_only=True)
+    assert checkpoint["speaker_to_id"] == metadata["speaker_to_id"] == mapping
+    if multi_speaker:
+        assert metadata["frames_per_token_by_speaker"] == {"reader": 24, "0019": 48}
+        with pytest.raises(ValueError, match="speaker IDs"):
+            check_speaker_mapping(checkpoint, {"0019": 1, "reader": 0})
+        monkeypatch.setattr(sys, "argv", cli + ["--list-speakers"])
+        infer.main()
+        assert capsys.readouterr().out.splitlines() == ["0019", "reader"]
+        for extra in ([], ["--speaker-id", "unknown"]):
+            monkeypatch.setattr(sys, "argv", cli + ["--text", "a"] + extra)
+            with pytest.raises(SystemExit) as exc:
+                infer.main()
+            assert exc.value.code == 2
+        test_list.write_text("one\ta\ntwo\tbb\t0019\n")
+        cli.extend(["--speaker-id", "reader"])
+    else:
+        test_list.write_text("one\ta\ntwo\tbb\n")
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "infer_zipvoice_single",
-            "--model-dir",
-            str(exp),
-            "--checkpoint-name",
-            "iter-3-avg-2.pt",
+        cli
+        + [
             "--test-list",
             str(test_list),
             "--res-dir",
@@ -260,4 +338,5 @@ def test_recipe_and_text_only_inference(tmp_path, config, monkeypatch):
     infer.main()
     assert sf.info(output / "one.wav").samplerate == 24000
     assert sf.info(output / "one.wav").frames == 12 * 256
-    assert sf.info(output / "two.wav").frames == 24 * 256
+    expected_frames = 48 if multi_speaker else 24
+    assert sf.info(output / "two.wav").frames == expected_frames * 256

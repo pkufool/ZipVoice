@@ -22,7 +22,7 @@ from zipvoice.bin import train_zipvoice
 
 
 def main():
-    train_zipvoice.main(single_speaker=True)
+    train_zipvoice.main(fixed_speakers=True)
 
 
 if __name__ == "__main__":

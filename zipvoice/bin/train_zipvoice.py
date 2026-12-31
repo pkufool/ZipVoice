@@ -40,10 +40,11 @@ import copy
 import json
 import logging
 import os
+from collections import Counter
 from functools import partial
 from pathlib import Path
 from shutil import copyfile
-from typing import List, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 import torch.multiprocessing as mp
@@ -58,9 +59,10 @@ from torch.utils.tensorboard import SummaryWriter
 import zipvoice.utils.diagnostics as diagnostics
 from zipvoice.dataset.datamodule import TtsDataModule
 from zipvoice.models.zipvoice import ZipVoice
-from zipvoice.models.zipvoice_single import ZipVoiceSingle
+from zipvoice.models.zipvoice_simple import ZipVoiceSimple
 from zipvoice.tokenizer.tokenizer import get_tokenizer
 from zipvoice.utils.checkpoint import (
+    check_speaker_mapping,
     load_checkpoint,
     remove_checkpoints,
     resume_checkpoint,
@@ -92,7 +94,7 @@ from zipvoice.utils.optim import ScaledAdam
 LRSchedulerType = Union[torch.optim.lr_scheduler._LRScheduler, LRScheduler]
 
 
-def get_parser(single_speaker: bool = False):
+def get_parser(fixed_speakers: bool = False):
     parser = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
@@ -239,7 +241,7 @@ def get_parser(single_speaker: bool = False):
         type=int,
         default=5000,
         help="Save checkpoint-N.pt every N batches and on the final iteration. "
-        "Single-speaker training with --num-iters skips epoch checkpoints.",
+        "Fixed-speaker training with --num-iters skips epoch checkpoints.",
     )
 
     parser.add_argument(
@@ -293,7 +295,7 @@ def get_parser(single_speaker: bool = False):
         "--condition-drop-ratio",
         type=float,
         default=0.2,
-        help="The drop rate of text condition during training.",
+        help="Probability of dropping conditioning during training.",
     )
 
     parser.add_argument(
@@ -360,11 +362,11 @@ def get_parser(single_speaker: bool = False):
         help="Vocabulary for the chosen tokenizer, one token and ID per tab-separated line.",
     )
 
-    parser.set_defaults(single_speaker=single_speaker)
-    if single_speaker:
-        parser.description = "Train a prompt-free ZipVoice model on one speaker."
+    parser.set_defaults(fixed_speakers=fixed_speakers)
+    if fixed_speakers:
+        parser.description = "Train ZipVoice Simple on a fixed set of speakers."
         parser.set_defaults(
-            exp_dir="exp/zipvoice_single",
+            exp_dir="exp/zipvoice_simple",
             model_config="conf/zipvoice_small.json",
             use_fp16=torch.cuda.is_available(),
         )
@@ -424,9 +426,7 @@ def get_params() -> AttributeDict:
 def compute_fbank_loss(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
-    features: Tensor,
-    features_lens: Tensor,
-    tokens: List[List[int]],
+    batch: dict,
     is_training: bool,
 ) -> Tuple[Tensor, MetricsTracker]:
     """
@@ -437,21 +437,23 @@ def compute_fbank_loss(
         Parameters for training. See :func:`get_params`.
       model:
         The model for training.
-      features:
-        The target acoustic feature.
-      features_lens:
-        The number of frames of each utterance.
-      tokens:
-        Input tokens that representing the transcripts.
+      batch:
+        Collated features, lengths, token sequences and speaker labels.
       is_training:
         True for training. False for validation. When it is True, this
         function enables autograd during computation; when it is False, it
         disables autograd.
     """
 
-    device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-
-    batch_size, num_frames, _ = features.shape
+    device = next(model.parameters()).device
+    tokens, features, features_lens = prepare_input(params, batch, device)
+    batch_size = features.size(0)
+    conditioning = {}
+    if params.fixed_speakers and params.num_speakers > 1:
+        conditioning["speaker_ids"] = torch.tensor(
+            [params.speaker_to_id[label] for label in batch["speakers"]],
+            device=device,
+        )
 
     noise = torch.randn_like(features)  # (B, T, F)
 
@@ -473,6 +475,7 @@ def compute_fbank_loss(
             noise=noise,
             t=t,
             condition_drop_ratio=params.condition_drop_ratio,
+            **conditioning,
         )
 
     assert loss.requires_grad == is_training
@@ -527,8 +530,6 @@ def train_one_epoch(
         be set to 0.
     """
     model.train()
-    device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-
     # used to track the stats over iterations in one epoch
     tot_loss = MetricsTracker()
 
@@ -587,22 +588,12 @@ def train_one_epoch(
 
         batch_size = len(batch["text"])
 
-        tokens, features, features_lens = prepare_input(
-            params=params,
-            batch=batch,
-            device=device,
-            return_tokens=True,
-            return_feature=True,
-        )
-
         try:
             with torch_autocast(dtype=torch.float16, enabled=params.use_fp16):
                 loss, loss_info = compute_fbank_loss(
                     params=params,
                     model=model,
-                    features=features,
-                    features_lens=features_lens,
-                    tokens=tokens,
+                    batch=batch,
                     is_training=True,
                 )
 
@@ -729,33 +720,21 @@ def compute_validation_loss(
     """Run the validation process."""
 
     model.eval()
-    device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-
     # used to summary the stats over iterations
     tot_loss = MetricsTracker()
 
-    for batch_idx, batch in enumerate(valid_dl):
-        tokens, features, features_lens = prepare_input(
-            params=params,
-            batch=batch,
-            device=device,
-            return_tokens=True,
-            return_feature=True,
-        )
-
+    for batch in valid_dl:
         loss, loss_info = compute_fbank_loss(
             params=params,
             model=model,
-            features=features,
-            features_lens=features_lens,
-            tokens=tokens,
+            batch=batch,
             is_training=False,
         )
         assert loss.requires_grad is False
         tot_loss = tot_loss + loss_info
 
     if world_size > 1:
-        tot_loss.reduce(device)
+        tot_loss.reduce(next(model.parameters()).device)
 
     if not tot_loss["frames"]:
         raise ValueError("No validation batches. Check the dev manifest and filters.")
@@ -807,27 +786,16 @@ def scan_pessimistic_batches_for_oom(
     logging.info(
         "Sanity check -- see if any of the batches in epoch 1 would cause OOM."
     )
-    device = model.device if isinstance(model, DDP) else next(model.parameters()).device
-
     batches, crit_values = find_pessimistic_batches(train_dl.sampler)
     for criterion, cuts in batches.items():
         batch = train_dl.dataset[cuts]
-        tokens, features, features_lens = prepare_input(
-            params=params,
-            batch=batch,
-            device=device,
-            return_tokens=True,
-            return_feature=True,
-        )
         try:
             with torch_autocast(dtype=torch.float16, enabled=params.use_fp16):
 
                 loss, loss_info = compute_fbank_loss(
                     params=params,
                     model=model,
-                    features=features,
-                    features_lens=features_lens,
-                    tokens=tokens,
+                    batch=batch,
                     is_training=True,
                 )
             loss.backward()
@@ -858,18 +826,41 @@ def tokenize_text(c: Cut, tokenizer):
     return c
 
 
-def get_frames_per_token(train_cuts: CutSet, dev_cuts: CutSet) -> float:
-    """Validate single-speaker splits and estimate the rate on training data.
+def split_libritts_cuts(cuts: CutSet) -> Tuple[CutSet, CutSet]:
+    """Hold out the second shuffled utterance of each speaker for validation.
+
+    LibriTTS dev-clean speakers are absent from training. Keeping the first
+    utterance in train also handles speakers with only one usable recording.
+    """
+    train = []
+    dev = {}
+    seen = set()
+    for cut in cuts:
+        speaker = cut.supervisions[0].speaker
+        if speaker is None or not str(speaker).strip():
+            raise ValueError(f"Missing LibriTTS speaker for cut {cut.id}")
+        if speaker in seen and speaker not in dev:
+            dev[speaker] = cut
+        else:
+            seen.add(speaker)
+            train.append(cut)
+    return CutSet.from_cuts(train), CutSet.from_cuts(dev.values())
+
+
+def get_speaker_stats(
+    train_cuts: CutSet, dev_cuts: CutSet
+) -> Tuple[float, Dict[str, float]]:
+    """Validate the fixed speaker set and estimate speaking rates.
 
     Args:
         train_cuts: Filtered training cuts with token IDs.
         dev_cuts: Filtered validation cuts with token IDs.
 
     Returns:
-        Total training frames divided by total in-vocabulary training tokens.
+        Training frames per token overall and per labeled speaker.
     """
-    frames = tokens = 0
-    speakers = set()
+    frames = Counter()
+    tokens = Counter()
     frame_shift = VocosFbankConfig.hop_length / VocosFbankConfig.sampling_rate
     for name, cuts in (("train", train_cuts), ("dev", dev_cuts)):
         if not len(cuts):
@@ -878,19 +869,81 @@ def get_frames_per_token(train_cuts: CutSet, dev_cuts: CutSet) -> float:
             sup = cut.supervisions[0]
             if not sup.tokens:
                 raise ValueError(f"No in-vocabulary tokens for {name} cut {cut.id}")
-            if sup.speaker:
-                speakers.add(sup.speaker)
-            if name == "train":
-                tokens += len(sup.tokens)
-                if cut.has_features:
-                    frames += cut.num_frames
-                else:
-                    frames += compute_num_frames(
-                        cut.duration, frame_shift, cut.sampling_rate
+            speaker = sup.speaker
+            if speaker is not None:
+                speaker = str(speaker).strip()
+                if not speaker:
+                    raise ValueError(f"Empty speaker ID for {name} cut {cut.id}")
+                sup.speaker = speaker
+            if name == "dev":
+                if speaker not in tokens:
+                    raise ValueError(
+                        f"Speaker {speaker!r} in dev cut {cut.id} is absent from training"
                     )
-    if len(speakers) > 1:
-        raise ValueError("Expected the same speaker in all train and dev cuts")
-    return frames / tokens
+                continue
+            tokens[speaker] += len(sup.tokens)
+            if None in tokens and len(tokens) > 1:
+                raise ValueError("Mixed labeled and unlabeled training speakers")
+            frames[speaker] += (
+                cut.num_frames
+                if cut.has_features
+                else compute_num_frames(cut.duration, frame_shift, cut.sampling_rate)
+            )
+
+    rates = {s: frames[s] / tokens[s] for s in tokens if s is not None}
+    return sum(frames.values()) / sum(tokens.values()), rates
+
+
+def prepare_cuts(params, datamodule, tokenizer) -> Tuple[CutSet, CutSet]:
+    """Filter and tokenize the training and validation splits."""
+
+    def keep_duration(cut: Cut) -> bool:
+        return params.min_len <= cut.duration <= params.max_len
+
+    if params.dataset == "emilia":
+        train_cuts = CutSet.mux(
+            datamodule.train_emilia_EN_cuts(),
+            datamodule.train_emilia_ZH_cuts(),
+            weights=[46000, 49000],
+        )
+        train_cuts = train_cuts.filter(keep_duration)
+        dev_cuts = CutSet.mux(
+            datamodule.dev_emilia_EN_cuts(),
+            datamodule.dev_emilia_ZH_cuts(),
+            weights=[0.5, 0.5],
+        )
+    elif params.dataset == "libritts":
+        train_cuts = datamodule.train_libritts_cuts()
+        train_cuts = train_cuts.filter(keep_duration)
+        if params.fixed_speakers:
+            train_cuts, dev_cuts = split_libritts_cuts(train_cuts)
+        else:
+            dev_cuts = datamodule.dev_libritts_cuts()
+    else:
+        assert params.dataset == "custom"
+        train_cuts = datamodule.train_custom_cuts(params.train_manifest)
+        train_cuts = train_cuts.filter(keep_duration)
+        dev_cuts = datamodule.dev_custom_cuts(params.dev_manifest)
+        # To avoid OOM issues due to too long dev cuts
+        dev_cuts = dev_cuts.filter(keep_duration)
+
+    if not params.fixed_speakers and params.tokenizer in ["emilia", "espeak", "dialog"]:
+        if not hasattr(train_cuts[0].supervisions[0], "tokens") or not hasattr(
+            dev_cuts[0].supervisions[0], "tokens"
+        ):
+            logging.warning(
+                f"Using {params.tokenizer} tokenizer but tokens are not prepared,"
+                f"will tokenize on-the-fly, which can slow down training significantly."
+            )
+    _tokenize_text = partial(tokenize_text, tokenizer=tokenizer)
+    train_cuts = train_cuts.map(_tokenize_text)
+    dev_cuts = dev_cuts.map(_tokenize_text)
+
+    if params.fixed_speakers:
+        # Reuse tokenized cuts for speaker statistics and subsequent epochs.
+        train_cuts = train_cuts.to_eager()
+        dev_cuts = dev_cuts.to_eager()
+    return train_cuts, dev_cuts
 
 
 def run(rank, world_size, args):
@@ -922,7 +975,7 @@ def run(rank, world_size, args):
 
     os.makedirs(f"{params.exp_dir}", exist_ok=True)
     if rank == 0:
-        if not params.single_speaker:
+        if not params.fixed_speakers:
             copyfile(params.model_config, params.exp_dir / "model.json")
         token_path = params.exp_dir / "tokens.txt"
         if Path(params.token_file).resolve() != token_path.resolve():
@@ -947,9 +1000,32 @@ def run(rank, world_size, args):
 
     logging.info(params)
 
+    datamodule = TtsDataModule(args)
+    train_cuts, dev_cuts = prepare_cuts(params, datamodule, tokenizer)
+    if params.fixed_speakers:
+        params.frames_per_token, rates = get_speaker_stats(train_cuts, dev_cuts)
+        # Embedding rows must be stable across ranks, shuffling and restarts.
+        params.speaker_to_id = {s: i for i, s in enumerate(sorted(rates))}
+        params.num_speakers = max(1, len(rates))
+        model_config["model"]["num_speakers"] = params.num_speakers
+        model_config["inference"] = {
+            "speaker_to_id": params.speaker_to_id,
+            "frames_per_token_by_speaker": rates,
+            "frames_per_token": params.frames_per_token,
+            "tokenizer": params.tokenizer,
+            "lang": params.lang,
+            "feat_scale": params.feat_scale,
+        }
+        logging.info(
+            f"Training set: {params.num_speakers} speakers, "
+            f"{params.frames_per_token:.3f} frames per token"
+        )
+        if tb_writer is not None:
+            tb_writer.add_scalar("train/frames_per_token", params.frames_per_token, 0)
+
     logging.info("About to create model")
 
-    model_cls = ZipVoiceSingle if params.single_speaker else ZipVoice
+    model_cls = ZipVoiceSimple if params.fixed_speakers else ZipVoice
     model = model_cls(
         **model_config["model"],
         **tokenizer_config,
@@ -957,7 +1033,12 @@ def run(rank, world_size, args):
 
     if params.checkpoint is not None:
         logging.info(f"Loading pre-trained model from {params.checkpoint}")
-        _ = load_checkpoint(filename=params.checkpoint, model=model, strict=True)
+        pretrained = load_checkpoint(
+            filename=params.checkpoint, model=model, strict=True
+        )
+        if params.fixed_speakers:
+            check_speaker_mapping(pretrained, params.speaker_to_id)
+        del pretrained
     num_param = sum([p.numel() for p in model.parameters()])
     logging.info(f"Number of parameters : {num_param}")
 
@@ -969,6 +1050,12 @@ def run(rank, world_size, args):
     assert params.start_epoch > 0, params.start_epoch
     if params.start_epoch > 1:
         checkpoints = resume_checkpoint(params=params, model=model, model_avg=model_avg)
+        if params.fixed_speakers:
+            check_speaker_mapping(checkpoints, params.speaker_to_id)
+
+    if params.fixed_speakers and rank == 0:
+        with open(params.exp_dir / "model.json", "w") as f:
+            json.dump(model_config, f, indent=2)
 
     model = model.to(params.device)
     if world_size > 1:
@@ -1020,70 +1107,6 @@ def run(rank, world_size, args):
     if params.inf_check:
         register_inf_check_hooks(model)
 
-    def remove_short_and_long_utt(c: Cut, min_len: float, max_len: float):
-        if c.duration < min_len or c.duration > max_len:
-            return False
-        return True
-
-    _remove_short_and_long_utt = partial(
-        remove_short_and_long_utt, min_len=params.min_len, max_len=params.max_len
-    )
-
-    datamodule = TtsDataModule(args)
-    if params.dataset == "emilia":
-        train_cuts = CutSet.mux(
-            datamodule.train_emilia_EN_cuts(),
-            datamodule.train_emilia_ZH_cuts(),
-            weights=[46000, 49000],
-        )
-        train_cuts = train_cuts.filter(_remove_short_and_long_utt)
-        dev_cuts = CutSet.mux(
-            datamodule.dev_emilia_EN_cuts(),
-            datamodule.dev_emilia_ZH_cuts(),
-            weights=[0.5, 0.5],
-        )
-    elif params.dataset == "libritts":
-        train_cuts = datamodule.train_libritts_cuts()
-        train_cuts = train_cuts.filter(_remove_short_and_long_utt)
-        dev_cuts = datamodule.dev_libritts_cuts()
-    else:
-        assert params.dataset == "custom"
-        train_cuts = datamodule.train_custom_cuts(params.train_manifest)
-        train_cuts = train_cuts.filter(_remove_short_and_long_utt)
-        dev_cuts = datamodule.dev_custom_cuts(params.dev_manifest)
-        # To avoid OOM issues due to too long dev cuts
-        dev_cuts = dev_cuts.filter(_remove_short_and_long_utt)
-
-    if not params.single_speaker and params.tokenizer in ["emilia", "espeak", "dialog"]:
-        if not hasattr(train_cuts[0].supervisions[0], "tokens") or not hasattr(
-            dev_cuts[0].supervisions[0], "tokens"
-        ):
-            logging.warning(
-                f"Using {params.tokenizer} tokenizer but tokens are not prepared,"
-                f"will tokenize on-the-fly, which can slow down training significantly."
-            )
-    _tokenize_text = partial(tokenize_text, tokenizer=tokenizer)
-    train_cuts = train_cuts.map(_tokenize_text)
-    dev_cuts = dev_cuts.map(_tokenize_text)
-
-    if params.single_speaker:
-        # Tokenize once for small corpora that are reused over many epochs.
-        train_cuts = train_cuts.to_eager()
-        dev_cuts = dev_cuts.to_eager()
-        params.frames_per_token = get_frames_per_token(train_cuts, dev_cuts)
-        logging.info(f"Training set: {params.frames_per_token:.3f} frames per token")
-        if tb_writer is not None:
-            tb_writer.add_scalar("train/frames_per_token", params.frames_per_token, 0)
-        if rank == 0:
-            model_config["inference"] = {
-                "frames_per_token": params.frames_per_token,
-                "tokenizer": params.tokenizer,
-                "lang": params.lang,
-                "feat_scale": params.feat_scale,
-            }
-            with open(params.exp_dir / "model.json", "w") as f:
-                json.dump(model_config, f, indent=2)
-
     train_dl = datamodule.train_dataloaders(train_cuts)
 
     valid_dl = datamodule.dev_dataloaders(dev_cuts)
@@ -1133,7 +1156,7 @@ def run(rank, world_size, args):
 
         # Small corpora can cycle through thousands of epochs in iteration mode.
         if params.num_iters > 0 and (
-            params.single_speaker or params.batch_idx_train >= params.num_iters
+            params.fixed_speakers or params.batch_idx_train >= params.num_iters
         ):
             continue
 
@@ -1166,10 +1189,10 @@ def run(rank, world_size, args):
         cleanup_dist()
 
 
-def main(single_speaker: bool = False):
-    parser = get_parser(single_speaker)
+def main(fixed_speakers: bool = False):
+    parser = get_parser(fixed_speakers)
     TtsDataModule.add_arguments(parser)
-    if single_speaker:
+    if fixed_speakers:
         parser.set_defaults(drop_last=False)
     args = parser.parse_args()
     if args.dataset == "custom":
