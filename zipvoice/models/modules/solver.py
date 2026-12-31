@@ -42,7 +42,7 @@ class DiffusionModel(torch.nn.Module):
         t: torch.Tensor,
         x: torch.Tensor,
         text_condition: torch.Tensor,
-        speech_condition: torch.Tensor,
+        speech_condition: Optional[torch.Tensor],
         padding_mask: Optional[torch.Tensor] = None,
         guidance_scale: Union[float, torch.Tensor] = 0.0,
         **kwargs
@@ -54,8 +54,8 @@ class DiffusionModel(torch.nn.Module):
             x: The initial value, with the shape (batch, seq_len, emb_dim).
             text_condition: The text_condition of the diffision model, with
                 the shape (batch, seq_len, emb_dim).
-            speech_condition: The speech_condition of the diffision model, with the
-                shape (batch, seq_len, emb_dim).
+            speech_condition: Prompt features (batch, seq_len, emb_dim), or
+                None for fixed-speaker synthesis.
             padding_mask: The mask for padding; True means masked position, with the
                 shape (batch, seq_len).
             guidance_scale: The scale of classifier-free guidance, a float or a tensor
@@ -63,12 +63,12 @@ class DiffusionModel(torch.nn.Module):
         Retrun:
             The prediction with the shape (batch, seq_len, emb_dim).
         """
-        if not torch.is_tensor(guidance_scale):
-            guidance_scale = torch.tensor(
-                guidance_scale, dtype=t.dtype, device=t.device
-            )
+        if torch.is_tensor(guidance_scale):
+            unguided = (guidance_scale == 0.0).all()
+        else:
+            unguided = guidance_scale == 0.0
 
-        if (guidance_scale == 0.0).all():
+        if unguided:
             return self.model_func(
                 t=t,
                 xt=x,
@@ -81,21 +81,20 @@ class DiffusionModel(torch.nn.Module):
             assert t.dim() == 0
 
             x = torch.cat([x] * 2, dim=0)
-            padding_mask = torch.cat([padding_mask] * 2, dim=0)
+            if padding_mask is not None:
+                padding_mask = torch.cat([padding_mask] * 2, dim=0)
 
             text_condition = torch.cat(
                 [torch.zeros_like(text_condition), text_condition], dim=0
             )
 
-            if t > 0.5:
-                speech_condition = torch.cat(
-                    [torch.zeros_like(speech_condition), speech_condition], dim=0
-                )
-            else:
-                guidance_scale = guidance_scale * 2
-                speech_condition = torch.cat(
-                    [speech_condition, speech_condition], dim=0
-                )
+            if speech_condition is not None:
+                if t > 0.5:
+                    uncond_speech = torch.zeros_like(speech_condition)
+                else:
+                    guidance_scale = guidance_scale * 2
+                    uncond_speech = speech_condition
+                speech_condition = torch.cat([uncond_speech, speech_condition], dim=0)
 
             data_uncond, data_cond = self.model_func(
                 t=t,
@@ -183,7 +182,7 @@ class EulerSolver:
         self,
         x: torch.Tensor,
         text_condition: torch.Tensor,
-        speech_condition: torch.Tensor,
+        speech_condition: Optional[torch.Tensor],
         padding_mask: torch.Tensor,
         num_step: int = 10,
         guidance_scale: Union[float, torch.Tensor] = 0.0,
@@ -199,8 +198,8 @@ class EulerSolver:
                 emb_dim).
             text_condition: The text condition of the diffision mode, with the
                 shape (batch, seq_len, emb_dim).
-            speech_condition: The speech condition of the diffision model, with the
-                shape (batch, seq_len, emb_dim).
+            speech_condition: Prompt features (batch, seq_len, emb_dim), or
+                None for fixed-speaker synthesis.
             padding_mask: The mask for padding; True means masked position, with the
                 shape (batch, seq_len).
             num_step: The number of ODE steps.

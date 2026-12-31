@@ -24,6 +24,7 @@ Each line of the TSV files should be in one of the following formats:
     to part of the wav. The start_time and end_time specify the start and end
     times of the text within the wav, which should be in seconds.
 
+Append a speaker ID to either format for fixed multi-speaker training.
 Note: {uniq_id} must be unique for each line.
 
 Usage:
@@ -80,7 +81,7 @@ def get_args():
         help="The path of the tsv file. Each line should be in the format: "
         "{uniq_id}\t{text}\t{wav_path}\t{start_time}\t{end_time} "
         "if text corresponds to part of the wav or {uniq_id}\t{text}\t{wav_path} "
-        "if the text corresponds to the full wav",
+        "if the text corresponds to the full wav. Optionally append a speaker ID.",
     )
     parser.add_argument(
         "--prefix",
@@ -141,7 +142,7 @@ def _parse_supervision(
     :return: A SupervisionSegment object
     """
 
-    uniq_id, text, wav_path, start, end = supervision
+    uniq_id, text, wav_path, start, end, speaker = supervision
     try:
         recording_id = wav_path.replace("/", "_").replace(".", "_")
 
@@ -160,6 +161,7 @@ def _parse_supervision(
             duration=duration,
             channel=recording.channel_ids,
             text=text.strip(),
+            speaker=speaker,
         )
     except Exception as e:
         logging.warning(f"Error processing line: {e}")
@@ -194,8 +196,13 @@ def prepare_dataset(
     recordings_path_set = set()
     supervision_list = list()
     with open(tsv_path, "r") as fr:
-        for line in fr:
-            items = line.strip().split("\t")
+        for line_no, line in enumerate(fr, 1):
+            items = line.rstrip("\r\n").split("\t")
+            speaker = None
+            if len(items) in (4, 6):
+                speaker = items.pop().strip()
+                if not speaker:
+                    raise ValueError(f"{tsv_path}:{line_no}: empty speaker ID")
             if len(items) == 3:
                 uniq_id, text, wav_path = items
                 start, end = 0, None
@@ -204,11 +211,11 @@ def prepare_dataset(
                 start, end = float(start), float(end)
             else:
                 raise ValueError(
-                    f"Invalid line format: {line},"
-                    "requries to be 3 columns or 5 columns"
+                    f"{tsv_path}:{line_no}: expected ID, text, path, "
+                    "optional start/end times and optional speaker ID"
                 )
             recordings_path_set.add(wav_path)
-            supervision_list.append((uniq_id, text, wav_path, start, end))
+            supervision_list.append((uniq_id, text, wav_path, start, end, speaker))
 
     logging.info("Starting to process recordings...")
     # Step 2: Process recordings

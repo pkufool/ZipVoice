@@ -292,10 +292,17 @@ def find_checkpoints(out_dir: Path, iteration: int = 0) -> List[str]:
     return ans
 
 
+def check_speaker_mapping(checkpoint: dict, speaker_to_id: Dict[str, int]) -> None:
+    """Prevent loading speaker embeddings with different labels for the same rows."""
+    if checkpoint.get("speaker_to_id") != speaker_to_id:
+        raise ValueError("Checkpoint speaker IDs do not match the fixed speaker set")
+
+
 def average_checkpoints_with_averaged_model(
     filename_start: str,
     filename_end: str,
     device: torch.device = torch.device("cpu"),
+    speaker_to_id: Optional[Dict[str, int]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Average model parameters over the range with given
     start model (excluded) and end model.
@@ -327,11 +334,16 @@ def average_checkpoints_with_averaged_model(
         is saved by :func:`save_checkpoint`.
       device:
         Move checkpoints to this device before averaging.
+      speaker_to_id:
+        Expected speaker embedding indices for a fixed-speaker model.
     """
     state_dict_start = torch.load(
         filename_start, map_location=device, weights_only=False
     )
     state_dict_end = torch.load(filename_end, map_location=device, weights_only=False)
+    if speaker_to_id is not None:
+        check_speaker_mapping(state_dict_start, speaker_to_id)
+        check_speaker_mapping(state_dict_end, speaker_to_id)
 
     average_period = state_dict_start["average_period"]
 
